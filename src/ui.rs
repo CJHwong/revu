@@ -688,8 +688,16 @@ fn stack_lines(
     let text_width = width.saturating_sub(badges_width(width < NARROW_INBOX) + 4);
     let unfolded = app.unfolded_stacks.contains(&found.key()) || !app.filter().is_empty();
     let marker = if unfolded { "  ▾ " } else { "  ▸ " };
-    let label = format!("stack on {}", found.stack.root);
-    let label = pad_to_width(&truncate_to_width(&label, text_width), text_width);
+    // The bottom PR names the work the rest of the stack builds on.
+    let bottom = found
+        .stack
+        .members
+        .first()
+        .map_or("", |link| link.title.as_str());
+    // The tag takes the marker's color, so a stack row reads apart from a PR row.
+    let tag = "stack: ";
+    let title_width = text_width.saturating_sub(display_width(tag));
+    let title = pad_to_width(&truncate_to_width(bottom, title_width), title_width);
     let length = found.stack.members.len();
     let count = if here.len() < length {
         format!("{} of {length} PRs here", here.len())
@@ -698,7 +706,8 @@ fn stack_lines(
     };
     let mut first = vec![
         paint.bold(marker, theme.fold),
-        paint.bold(label, theme.foreground),
+        paint.bold(tag, theme.fold),
+        paint.bold(title, theme.foreground),
         Span::raw(GAP),
         pad_span(paint.span(count, theme.accent), REVIEW_WIDTH),
     ];
@@ -706,7 +715,7 @@ fn stack_lines(
         first.push(Span::raw(GAP));
         first.push(status);
     }
-    let meta = stack_meta(found, newest, text_width, paint.now);
+    let meta = stack_meta(found, &here, newest, text_width, paint.now);
     let mut second = vec![
         Span::raw("    "),
         paint.span(pad_to_width(&meta, text_width), secondary),
@@ -722,17 +731,35 @@ fn stack_lines(
     [Line::from(first), Line::from(second)]
 }
 
-/// The repo and the newest update of the stack's PRs in the group, as much as fits.
-fn stack_meta(found: &RepoStack, newest: &PrSummary, width: usize, now: DateTime<Utc>) -> String {
-    let full = format!(
-        "{}, updated {}",
+/// The repo, the base branch, the authors and the newest update of the stack's PRs in
+/// the group, as much as fits. The update time goes first when space runs out.
+fn stack_meta(
+    found: &RepoStack,
+    here: &[&PrSummary],
+    newest: &PrSummary,
+    width: usize,
+    now: DateTime<Utc>,
+) -> String {
+    let mut authors: Vec<&str> = Vec::new();
+    for link in &found.stack.members {
+        let Some(member) = here.iter().find(|member| member.number == link.number) else {
+            continue;
+        };
+        if !authors.contains(&member.author.as_str()) {
+            authors.push(&member.author);
+        }
+    }
+    let base = format!(
+        "{} on {} by {}",
         found.repo,
-        relative_time(newest.updated_at, now)
+        found.stack.root,
+        authors.join(", ")
     );
+    let full = format!("{base}, updated {}", relative_time(newest.updated_at, now));
     if display_width(&full) <= width {
         full
     } else {
-        truncate_to_width(&found.repo, width)
+        truncate_to_width(&base, width)
     }
 }
 
@@ -4964,8 +4991,10 @@ mod tests {
             theme: &theme,
             now: Utc::now(),
         };
-        let member = |number, base: &str, head: &str| PrSummary {
+        let member = |number, base: &str, head: &str, author: &str| PrSummary {
             number,
+            title: format!("feat: step {number}"),
+            author: author.to_string(),
             base: base.to_string(),
             head: head.to_string(),
             repo: "acme/billing".to_string(),
@@ -4978,8 +5007,8 @@ mod tests {
             title: "A".to_string(),
             total: 2,
             prs: vec![
-                member(2, "stack/one", "stack/two"),
-                member(1, "feature/invoice-rework-2026q4", "stack/one"),
+                member(2, "stack/one", "stack/two", "bob"),
+                member(1, "feature/invoice-rework-2026q4", "stack/one", "alice"),
             ],
             collapsed: false,
         }];
@@ -5022,8 +5051,8 @@ mod tests {
                 Some(turn_column),
                 "{second}\n{pr_second}"
             );
-            assert!(first.contains("stack on feature/"), "{first}");
-            assert!(second.contains("acme/billing"), "{second}");
+            assert!(first.contains("stack: feat: step 1"), "{first}");
+            assert!(second.contains("acme/billing on feature/"), "{second}");
             assert!(display_width(&first) <= width, "{first}");
         }
         let [_, wide] = text(stack_lines(
@@ -5034,7 +5063,12 @@ mod tests {
             false,
             paint,
         ));
-        assert!(wide.contains("acme/billing, updated 2h ago"), "{wide}");
+        assert!(
+            wide.contains(
+                "acme/billing on feature/invoice-rework-2026q4 by alice, bob, updated 2h ago"
+            ),
+            "{wide}"
+        );
     }
 
     #[test]
