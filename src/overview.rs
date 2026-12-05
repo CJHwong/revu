@@ -211,6 +211,8 @@ fn stack_card(context: &Context, found: &RepoStack, width: usize) -> Vec<TextRow
         .position(number)
         .map_or(0, |position| position - 1);
     let length = members.len();
+    let depths = found.stack.depths();
+    let marks = found.stack.marks();
     let mut title = vec![
         context.bold("Stack", theme.heading),
         context.span(format!(" {}/{length}", current + 1), theme.accent),
@@ -228,7 +230,7 @@ fn stack_card(context: &Context, found: &RepoStack, width: usize) -> Vec<TextRow
     let mut content = vec![TextRow::plain(Line::from(
         context.span(format!("  on {}", found.stack.root), theme.muted),
     ))];
-    for slot in stack::window(length, current + 1, context.stack_full) {
+    for slot in stack::window(&depths, current + 1, context.stack_full) {
         let row = match slot {
             Slot::Gap(count) => TextRow {
                 action: Some(RowAction::FullStack),
@@ -247,9 +249,10 @@ fn stack_card(context: &Context, found: &RepoStack, width: usize) -> Vec<TextRow
                     (false, ReviewState::Awaiting) => ("open", theme.muted),
                 };
                 let head = format!(
-                    "{} {:>position_width$}/{length} #{:<number_width$} ",
+                    "{} {:>position_width$}/{length} {}#{:<number_width$} ",
                     if this { "▶" } else { " " },
                     index + 1,
+                    marks[index],
                     member.number,
                 );
                 let room = inner.saturating_sub(head.width() + state.width() + 2);
@@ -276,7 +279,7 @@ fn stack_card(context: &Context, found: &RepoStack, width: usize) -> Vec<TextRow
         };
         content.push(row);
     }
-    if context.stack_full && length > stack::window(length, current + 1, false).len() {
+    if context.stack_full && length > stack::window(&depths, current + 1, false).len() {
         content.push(TextRow {
             action: Some(RowAction::FullStack),
             anchor: true,
@@ -892,6 +895,7 @@ mod tests {
                 cross_repo: false,
                 is_draft: place == 10,
                 review: ReviewState::Awaiting,
+                depth: place - 1,
             })
             .collect();
         let found = RepoStack {
