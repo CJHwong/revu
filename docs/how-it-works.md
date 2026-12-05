@@ -49,6 +49,26 @@ Under the review state, the second line says who the pull request waits on, and 
 
 In a terminal at least 160 columns wide, the right 40% of the inbox previews the selected pull request: its branches, whether it can merge, the reviewers, the labels and the description. revu fetches the preview once the cursor rests on a row for 300 ms, so moving through the list sends no request per row. It fetches again when the row shows a newer update, a new head commit, other checks or another merge state, such as after a push to the base branch. A failed preview tries again on `r`. Each preview is one GraphQL call, 1 point of the API budget. Opening a pull request whose preview is current shows that preview at once and skips fetching it again; `r` in the pull request fetches everything.
 
+revu keeps what it fetched about each pull request for as long as it runs, and every screen reads the same copy:
+
+| Kept | Used again while |
+|---|---|
+| The detail: branches, reviewers, labels, description | The inbox row shows no newer update, head commit, checks or merge state |
+| The checks, commits and conversation | The inbox row shows no update, head commit or checks newer than the fetch. Your own comment, review or reply drops it. |
+| The changed files, with your Viewed boxes | The pull request's base and head commits are the same |
+
+A detail fetched for the preview or the open pull request also updates its inbox row, in place, when it is newer.
+
+### Background refresh
+
+Every `refresh_minutes`, 5 by default, revu fetches the inbox again. A background fetch never moves a row under you:
+
+- When you have pressed no key for 10 seconds on the inbox, the new rows show at once, and the selection stays on its pull request.
+- When you are using the inbox, the rows wait and the top line says how many pull requests changed, such as `3 PRs changed, r to show`. Using the inbox means a key in the last 10 seconds, a filter, or an open menu or box.
+- When a pull request is open, the rows wait until you go back to the inbox. If the fetch shows the open pull request has new commits or comments, the footer says so, such as `new commits on GitHub, r reloads`. The pull request itself never reloads until you press `r`.
+
+A failed background fetch keeps the rows you have and tries again next time. It does not take the screen over when the network drops; the next fetch you start says so.
+
 ## Stacked pull requests
 
 A pull request sits on top of another when its base branch is the other one's head branch, in the same repository. A bottom pull request and every pull request on top of it, directly or through others, form a stack when there are two or more. Two pull requests can sit on the same one, so a stack can branch. revu links them by branch name only. A pull request from a fork never counts as the one below another.
@@ -79,7 +99,7 @@ GitHub keeps more than one counter and reports them at random. revu shows the lo
 
 The label menu loads a repository's labels once per pull request you open, not on every keystroke.
 
-To link stacks, revu fetches the open pull requests of a repository: 100 per call, with only their branches, titles and states. Each call costs 1 point, so a repository with 156 open pull requests costs 2, however deep its stacks are. revu asks once per inbox refresh, for each repository with an inbox row based on a branch other than the default one, and for the pull request you open. A repository with more than 1,000 open pull requests links only the newest 1,000.
+To link stacks, revu fetches the open pull requests of a repository: 100 per call, with only their branches, titles and states. Each call costs 1 point, so a repository with 156 open pull requests costs 2, however deep its stacks are. revu asks once per inbox refresh, for each repository with an inbox row based on a branch other than the default one, and for the pull request you open. A background refresh asks again only when an inbox row of the repository comes, goes or moves to another base, or after 3 background refreshes, since a pull request outside the inbox can join a stack too. So a background refresh usually costs only its group searches. A repository with more than 1,000 open pull requests links only the newest 1,000.
 
 Until the first answer arrives, a stack row says `linking...` and shows no places, because the loaded rows alone may miss a pull request in the middle. A refresh keeps the last answer until the next one arrives. If a call fails, the footer says why. A stack with no earlier answer then says `linked from the inbox only`.
 

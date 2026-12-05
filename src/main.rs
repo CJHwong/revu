@@ -214,6 +214,8 @@ struct Session {
     /// Viewed writes, sent one at a time in the order of the presses, so GitHub ends on
     /// the last one.
     viewed_writes: Sender<ViewedWrite>,
+    /// When the last fetch of the inbox started, by r or in the background.
+    last_fetch: Instant,
 }
 
 struct ViewedWrite {
@@ -237,6 +239,7 @@ fn main() -> Result<()> {
         enhanced_keys: false,
         pending_clone: None,
         viewed_writes,
+        last_fetch: Instant::now(),
     };
     let mut app = App::new();
     show_config(&mut app, &session.config);
@@ -251,7 +254,7 @@ fn main() -> Result<()> {
     }
     app.theme_name = theme::name_of(&session.config.theme).unwrap_or(app.theme_name);
     use_syntax_theme(&mut app, &session.config.theme);
-    start_inbox_fetch(&session, &mut app);
+    start_inbox_fetch(&mut session, &mut app);
     // Ctrl+L completes the clones' repos, so their names load before its first use.
     app.queued = app.clone_repos_request();
     // Starting the fetch clears the top line's error, so these go up after it.
@@ -298,6 +301,8 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, session: &mut Session) -> 
         app.rate_limit = github::rate_limit();
         terminal.draw(|frame| ui::render(frame, app, &session.config.theme, Utc::now()))?;
         apply_messages(app, &session.receiver);
+        refresh_in_background(app, session);
+        app.settle_background(Instant::now());
         app.settle_find();
         dispatch_requests(app, session);
         if let Some(action) = app.queued.take()
@@ -357,6 +362,7 @@ fn handle_input(
     app: &mut App,
     session: &mut Session,
 ) -> Result<bool> {
+    app.note_input(Instant::now());
     let action = match input {
         // The gallery holds the keys while it is open, so the wheel, clicks and a paste
         // do not reach the PR behind it.
@@ -1293,9 +1299,29 @@ fn refresh(app: &mut App, session: &mut Session) {
 }
 
 /// One thread per group, so each group shows as soon as its own search returns.
-fn start_inbox_fetch(session: &Session, app: &mut App) {
+fn start_inbox_fetch(session: &mut Session, app: &mut App) {
     app.cache.forget_failures();
     let generation = app.start_inbox(&session.config.groups);
+    fetch_groups(session, generation, true);
+}
+
+/// Fetches the inbox again once `refresh_minutes` passed since the last fetch, while
+/// no fetch runs. Its rows wait while you read; see `App::settle_background`.
+fn refresh_in_background(app: &mut App, session: &mut Session) {
+    let minutes = session.config.refresh_minutes;
+    let due = session.last_fetch.elapsed() >= Duration::from_secs(u64::from(minutes) * 60);
+    if minutes == 0 || !due || app.loading || app.background_running() {
+        return;
+    }
+    let generation = app.start_background();
+    fetch_groups(session, generation, false);
+}
+
+/// One thread per group, so each group shows as soon as its own search returns. A
+/// failed background fetch asks gh nothing: a lost network would take the whole
+/// screen while you read, and the next fetch you start says so anyway.
+fn fetch_groups(session: &mut Session, generation: u64, ask_gh: bool) {
+    session.last_fetch = Instant::now();
     let updated_since = session
         .config
         .updated_within_days
@@ -1305,7 +1331,9 @@ fn start_inbox_fetch(session: &Session, app: &mut App) {
         thread::spawn(move || {
             let result =
                 github::fetch_group(&group, updated_since).map_err(|error| format!("{error:#}"));
-            if let Err(error) = &result {
+            if let Err(error) = &result
+                && ask_gh
+            {
                 report_gh_problem(&sender, error);
             }
             // The receiver only goes away when the app exits, so a failed send needs no handling.
