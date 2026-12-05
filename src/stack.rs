@@ -144,6 +144,33 @@ impl Stack {
     }
 }
 
+impl Stack {
+    /// The rails in the blank line below each member: the ones still open, and a new
+    /// bar under a fork, which leads into its first branch.
+    pub fn rails_below(&self) -> Vec<String> {
+        let depths = self.depths();
+        self.marks()
+            .iter()
+            .enumerate()
+            .map(|(index, mark)| {
+                let forks = children(&depths, index).len() > 1;
+                format!("{}{}", rail(mark), if forks { "│  " } else { "" })
+            })
+            .collect()
+    }
+}
+
+/// The rails that run on below a member's title, through its other lines: a branch
+/// still open keeps its bar, a branch that started here or ended goes blank.
+pub fn rail(mark: &str) -> String {
+    mark.chars()
+        .map(|glyph| match glyph {
+            '├' | '│' => '│',
+            _ => ' ',
+        })
+        .collect()
+}
+
 /// The rails of one member, outermost fork first.
 fn rails(index: usize, parents: &[Option<usize>], children: &[Vec<usize>]) -> String {
     // Each fork under the member, with the child that starts the member's branch.
@@ -164,10 +191,10 @@ fn rails(index: usize, parents: &[Option<usize>], children: &[Vec<usize>]) -> St
             let last = children[fork].last() == Some(&branch);
             let starts = level == innermost && branch == index;
             match (starts, last) {
-                (true, false) => "├ ",
-                (true, true) => "└ ",
-                (false, false) => "│ ",
-                (false, true) => "  ",
+                (true, false) => "├─ ",
+                (true, true) => "└─ ",
+                (false, false) => "│  ",
+                (false, true) => "   ",
             }
         })
         .collect()
@@ -447,7 +474,14 @@ mod tests {
             link(2520, "verdict", "more"),
         ])[0];
         assert_eq!(numbers(tree), vec![2503, 2506, 2511, 2518, 2514, 2520]);
-        assert_eq!(tree.marks(), vec!["", "├ ", "│ ", "│ ", "└ ", "  "]);
+        assert_eq!(tree.marks(), vec!["", "├─ ", "│  ", "│  ", "└─ ", "   "]);
+        let rails: Vec<String> = tree.marks().iter().map(|mark| rail(mark)).collect();
+        assert_eq!(rails, vec!["", "│  ", "│  ", "│  ", "   ", "   "]);
+        assert_eq!(
+            tree.rails_below(),
+            vec!["│  ", "│  ", "│  ", "│  ", "   ", "   "],
+            "the fork's bar runs down into its first branch"
+        );
         let chain = &trees(&[link(1, "main", "a"), link(2, "a", "b"), link(3, "b", "c")])[0];
         assert!(
             chain.marks().iter().all(String::is_empty),
@@ -467,7 +501,10 @@ mod tests {
             link(6, "a", "f"),
         ])[0];
         assert_eq!(numbers(tree), vec![1, 2, 3, 5, 4, 6]);
-        assert_eq!(tree.marks(), vec!["", "├ ", "│ ├ ", "│ │ ", "│ └ ", "└ "]);
+        assert_eq!(
+            tree.marks(),
+            vec!["", "├─ ", "│  ├─ ", "│  │  ", "│  └─ ", "└─ "]
+        );
     }
 
     #[test]

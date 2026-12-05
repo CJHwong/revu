@@ -625,6 +625,7 @@ fn row_item(
     width: usize,
     paint: Paint,
 ) -> ListItem<'static> {
+    let mut spacer = Line::default();
     let mut lines = match item.row {
         Row::Header(group_index) => {
             let loading = app.group_loading.get(group_index).copied().unwrap_or(false);
@@ -639,11 +640,26 @@ fn row_item(
                 .place(&pr.repo, pr.number)
                 .map(|place| (place.position, &stacks.stacks[place.stack]))
                 .filter(|(_, found)| found.complete)
-                .map(|(position, found)| StackPlace {
-                    position,
-                    length: found.stack.members.len(),
-                    mark: found.stack.marks().swap_remove(position - 1),
+                .map(|(position, found)| {
+                    let marks = found.stack.marks();
+                    StackPlace {
+                        position,
+                        length: found.stack.members.len(),
+                        forked: marks.iter().any(|mark| !mark.is_empty()),
+                        mark: marks[position - 1].clone(),
+                        below: found.stack.rails_below().swap_remove(position - 1),
+                    }
                 });
+            spacer =
+                place
+                    .as_ref()
+                    .filter(|place| place.forked)
+                    .map_or_else(Line::default, |place| {
+                        Line::from(vec![
+                            Span::raw(" ".repeat(4 + display_width(&place.tag()))),
+                            paint.span(place.below.clone(), paint.theme.fold),
+                        ])
+                    });
             pr_lines(pr, place, app.seen.is_new(pr), width, item.selected, paint).to_vec()
         }
         Row::Stack(group_index, pr_index) => {
@@ -662,8 +678,9 @@ fn row_item(
         lines.insert(0, Line::default());
     }
     // A blank line after each PR keeps one PR's two lines apart from the next one's.
+    // In a stack with a fork, the rails run on through it.
     if matches!(item.row, Row::Pr(..) | Row::Stack(..)) {
-        lines.push(Line::default());
+        lines.push(spacer);
     }
     ListItem::new(Text::from(lines))
 }
@@ -837,6 +854,28 @@ struct StackPlace {
     length: usize,
     /// The branch mark from `Stack::marks`, empty on a straight chain.
     mark: String,
+    /// The stack has a fork, so its rows draw rails and their second line sits under
+    /// the title.
+    forked: bool,
+    /// The rails in the blank line below the row, from `Stack::rails_below`.
+    below: String,
+}
+
+impl StackPlace {
+    /// The place, such as ` 5/10 `, padded so every member's place takes one width.
+    fn tag(&self) -> String {
+        let width = self.length.to_string().len();
+        format!("{:>width$}/{} ", self.position, self.length)
+    }
+}
+
+/// What runs below a stacked row's title, under its place: the rails still open.
+fn rail_spans(place: &StackPlace, paint: Paint) -> [Span<'static>; 2] {
+    let under_tag = " ".repeat(4 + display_width(&place.tag()));
+    [
+        Span::raw(under_tag),
+        paint.span(crate::stack::rail(&place.mark), paint.theme.fold),
+    ]
 }
 
 fn pr_lines(
@@ -852,16 +891,9 @@ fn pr_lines(
     let narrow = width < NARROW_INBOX;
     let badges = Line::from(badge_spans(pr, secondary, narrow, paint));
     let text_width = width.saturating_sub(badges.width() + 4);
-    let tag = stack.map_or_else(String::new, |place| {
-        format!(
-            "{:>width$}/{} {}",
-            place.position,
-            place.length,
-            place.mark,
-            width = place.length.to_string().len()
-        )
-    });
-    let title_width = text_width.saturating_sub(display_width(&tag));
+    let tag = stack.as_ref().map_or_else(String::new, StackPlace::tag);
+    let mark = stack.as_ref().map_or("", |place| place.mark.as_str());
+    let title_width = text_width.saturating_sub(display_width(&tag) + display_width(mark));
     let title = pad_to_width(&truncate_to_width(&pr.title, title_width), title_width);
 
     let mut first = vec![
@@ -871,14 +903,23 @@ fn pr_lines(
             Span::from("    ")
         },
         paint.span(tag, theme.accent),
+        paint.span(mark.to_string(), theme.fold),
         paint.bold(title, theme.foreground),
     ];
     first.extend(badges.spans);
 
     let size = size_spans(pr, secondary, narrow, paint);
     let size_width: usize = size.iter().map(Span::width).sum();
-    let meta = repo_line(pr, text_width.saturating_sub(size_width), paint.now);
-    let mut second = vec![Span::raw("    "), paint.span(meta, secondary)];
+    // In a stack with a fork, the second line sits under the title, right of the rails.
+    let lead = match stack.as_ref().filter(|place| place.forked) {
+        Some(place) => rail_spans(place, paint).to_vec(),
+        None => vec![Span::raw("    ")],
+    };
+    let lead_width: usize = lead.iter().map(Span::width).sum();
+    let meta_width = (4 + text_width).saturating_sub(lead_width + size_width);
+    let meta = repo_line(pr, meta_width, paint.now);
+    let mut second = lead;
+    second.push(paint.span(meta, secondary));
     second.extend(size);
     let labels = turn_spans(pr, secondary, paint);
     if !labels.is_empty() {
