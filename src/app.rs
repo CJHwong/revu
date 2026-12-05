@@ -5644,6 +5644,8 @@ impl App {
     }
 
     fn open_pr(&mut self, pr: PrRef, summary: Option<PrSummary>) -> Action {
+        // A move from one PR to another, such as { or }, leaves the first one too.
+        self.keep_files();
         self.error = None;
         let mut view = DetailView::new(
             pr.clone(),
@@ -6912,6 +6914,32 @@ mod tests {
             panic!("expected detail screen")
         };
         file.viewed = crate::model::ViewedState::Viewed;
+        assert_eq!(view.loaded_files(), Some(&vec![file]));
+    }
+
+    #[test]
+    fn moving_to_another_pr_in_the_stack_keeps_the_files() {
+        let (mut app, reference) = opened_sample();
+        let file = crate::model::ChangedFile {
+            path: "a.rs".to_string(),
+            additions: 1,
+            deletions: 0,
+            change: "modified".to_string(),
+            viewed: crate::model::ViewedState::Viewed,
+        };
+        app.set_files(&reference, Ok(vec![file.clone()]));
+        // } opens the next PR up; { comes back.
+        app.open_stack_member(reference.number + 1);
+        app.open_stack_member(reference.number);
+        let load = app.start_load(&reference).unwrap();
+        app.set_loaded_detail(&reference, load, Ok(crate::model::tests::sample_detail()));
+        if let Screen::Detail(view) = &mut app.screen {
+            view.tab = Tab::Files;
+        }
+        assert_eq!(app.take_files_request(), None, "no fetch");
+        let Screen::Detail(view) = &app.screen else {
+            panic!("expected detail screen")
+        };
         assert_eq!(view.loaded_files(), Some(&vec![file]));
     }
 
