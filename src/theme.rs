@@ -302,7 +302,8 @@ const GITHUB: Theme = Theme {
 };
 
 /// IntelliJ's classic dark theme: orange keywords, olive strings, blue numbers. bat has no
-/// Darcula, so code takes Visual Studio Dark+, the nearest on the same dark grey.
+/// Darcula, and newer bats dropped Visual Studio Dark+, so revu ships one; see
+/// syntax_theme.
 const DARCULA: Theme = Theme {
     background: Color::Rgb(0x2b, 0x2b, 0x2b),
     foreground: Color::Rgb(0xa9, 0xb7, 0xc6),
@@ -314,7 +315,7 @@ const DARCULA: Theme = Theme {
     warning: Color::Rgb(0xff, 0xc6, 0x6d),
     danger: Color::Rgb(0xff, 0x6b, 0x68),
     fold: Color::Rgb(0x98, 0x76, 0xaa),
-    bat_theme: "Visual Studio Dark+",
+    bat_theme: "Darcula",
     added_bg: Color::Rgb(0x29, 0x44, 0x36),
     removed_bg: Color::Rgb(0x55, 0x34, 0x34),
 };
@@ -481,7 +482,7 @@ mod tests {
         // revu ships these itself.
         for (name, theme) in THEMES
             .iter()
-            .filter(|(_, theme)| theme.bat_theme != "JetBrains Dark")
+            .filter(|(_, theme)| crate::syntax_theme::shipped(theme.bat_theme).is_none())
         {
             assert!(
                 known.lines().any(|line| line.trim() == theme.bat_theme),

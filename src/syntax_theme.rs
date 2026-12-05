@@ -9,10 +9,13 @@ use std::process::Command;
 use std::sync::Mutex;
 
 /// The themes revu ships: the name `bat --theme` takes, and the TextMate theme file.
-const SHIPPED: [(&str, &str); 1] = [(
-    "JetBrains Dark",
-    include_str!("../assets/JetBrains Dark.tmTheme"),
-)];
+const SHIPPED: [(&str, &str); 2] = [
+    (
+        "JetBrains Dark",
+        include_str!("../assets/JetBrains Dark.tmTheme"),
+    ),
+    ("Darcula", include_str!("../assets/Darcula.tmTheme")),
+];
 
 /// The cache folder for the theme in use, when revu ships it; None for the themes
 /// `bat` has itself, which read the user's own cache.
@@ -43,7 +46,7 @@ pub fn apply(command: &mut Command) {
     }
 }
 
-fn shipped(bat_theme: &str) -> Option<&'static str> {
+pub fn shipped(bat_theme: &str) -> Option<&'static str> {
     SHIPPED
         .iter()
         .find(|(name, _)| *name == bat_theme)
@@ -135,12 +138,12 @@ mod tests {
             output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         };
         let bat = list("bat", "--list-themes").unwrap();
-        assert!(
-            bat.lines().any(|line| line.trim() == "JetBrains Dark"),
-            "{bat}"
-        );
-        if let Ok(delta) = list("delta", "--list-syntax-themes") {
-            assert!(delta.contains("JetBrains Dark"), "{delta}");
+        let delta = list("delta", "--list-syntax-themes");
+        for (name, _) in SHIPPED {
+            assert!(bat.lines().any(|line| line.trim() == name), "{name}: {bat}");
+            if let Ok(delta) = &delta {
+                assert!(delta.contains(name), "{name}: {delta}");
+            }
         }
         let built = fs::metadata(cache.join("bat").join("themes.bin")).unwrap();
         prepare(&root).unwrap();
@@ -156,5 +159,6 @@ mod tests {
     fn a_theme_bat_has_needs_no_cache() {
         assert!(shipped("Dracula").is_none());
         assert!(shipped("JetBrains Dark").is_some());
+        assert!(shipped("Darcula").is_some());
     }
 }
