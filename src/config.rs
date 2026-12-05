@@ -57,6 +57,12 @@ const DEFAULTS: &str = r#"# Runs when you press d. {repo}, {number} and {url} ar
 # the diff opens in less.
 open_diff: "if command -v delta >/dev/null; then gh pr diff {number} -R {repo} | delta; else gh pr diff {number} -R {repo} --color=always | less -R; fi"
 
+# Minutes between fetches of the inbox in the background; 0 turns them off. Each
+# fetch runs one search per group, 3 points each of GitHub's 5,000 an hour, so 5
+# groups every 5 minutes cost about 180. While you read a PR or use the inbox, the
+# new rows wait, and the top line says how many PRs changed.
+refresh_minutes: 5
+
 # Diff views for the Files changed and Commits tabs; m switches between them.
 # Each command runs in the repo's clone. {base} and {head} are commits, {paths} is
 # the file (both names for a rename), {width} is the pane width. {syntax_theme},
@@ -116,6 +122,9 @@ fn defaults() -> Config {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub updated_within_days: Option<u32>,
+    /// 0: no fetches in the background.
+    #[serde(default = "default_refresh_minutes")]
+    pub refresh_minutes: u32,
     #[serde(default = "default_open_diff")]
     pub open_diff: String,
     #[serde(default = "default_groups")]
@@ -192,6 +201,10 @@ pub struct Renderer {
 
 pub fn default_renderers() -> Vec<Renderer> {
     defaults().diff_renderers
+}
+
+fn default_refresh_minutes() -> u32 {
+    defaults().refresh_minutes
 }
 
 fn default_open_diff() -> String {
@@ -760,6 +773,13 @@ mod tests {
         assert!(text.starts_with("# mine\n"), "{text}");
         assert_eq!(parse(&text).unwrap().updated_within_days, None);
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_inbox_refreshes_every_5_minutes_unless_set() {
+        assert_eq!(parse("groups: []\n").unwrap().refresh_minutes, 5);
+        let off = parse("refresh_minutes: 0\ngroups: []\n").unwrap();
+        assert_eq!(off.refresh_minutes, 0);
     }
 
     #[test]

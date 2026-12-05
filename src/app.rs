@@ -426,6 +426,9 @@ pub struct DetailView {
     /// The inbox row the PR was opened from, which draws the header until the detail
     /// arrives. None for a PR opened by link.
     pub summary: Option<PrSummary>,
+    /// A background fetch of the inbox found this PR newer on GitHub. The PR does not
+    /// reload under you; the footer says so until r.
+    pub outdated: Option<&'static str>,
     /// `None` while the request runs.
     pub detail: Option<Result<PrDetail, String>>,
     /// Checks, commits and the conversation, which arrive separately.
@@ -565,6 +568,7 @@ impl DetailView {
             load_started: Utc::now(),
             activity_stamp: None,
             summary: None,
+            outdated: None,
             detail: None,
             activity: None,
             tab: Tab::Overview,
@@ -3100,7 +3104,13 @@ pub struct App {
     pub open_links: HashMap<String, LinksState>,
     /// The inbox fetch each repo's open PRs were last asked for. The last answer stays
     /// until the next one arrives, as a group keeps its rows.
-    links_asked: HashMap<String, u64>,
+    links_asked: HashMap<String, LinksAsked>,
+    /// The fetch number of the last inbox fetch you asked for with r, or at start.
+    manual_generation: u64,
+    /// The running or waiting background fetch of the inbox.
+    background: Option<Background>,
+    /// Your last key, click or wheel tick.
+    last_input: Option<std::time::Instant>,
     /// The stacks the user unfolded, by repo and bottom PR. A stack starts folded.
     pub unfolded_stacks: HashSet<(String, u64)>,
     pub list_state: ListState,
@@ -3214,6 +3224,46 @@ pub struct Previews {
     fetching: HashSet<PrRef>,
 }
 
+/// How long after your last input the inbox counts as in use. A background fetch
+/// that lands sooner waits, so no row moves under you.
+const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How many background fetches reuse a repo's open PRs while none of its inbox rows
+/// moves. A PR outside the inbox can join a stack too, so they go stale in the end.
+const LINKS_REUSE_TICKS: u64 = 3;
+
+/// When a repo's open PRs were last asked for, and what its inbox rows were then.
+struct LinksAsked {
+    generation: u64,
+    rows: u64,
+}
+
+/// A fetch of the inbox that no keypress asked for. Its groups wait here, and show
+/// at once only when you are not using the inbox.
+struct Background {
+    generation: u64,
+    groups: Vec<Option<Result<Group, String>>>,
+    fetched_at: DateTime<Utc>,
+    /// It landed while you used the inbox or read a PR, so it waits for r or for
+    /// the next screen change.
+    held: bool,
+}
+
+impl Background {
+    fn complete(&self) -> bool {
+        self.groups.iter().all(Option::is_some)
+    }
+
+    /// The fetched rows, from the groups that loaded.
+    fn rows(&self) -> impl Iterator<Item = &PrSummary> {
+        self.groups
+            .iter()
+            .flatten()
+            .flat_map(|result| result.iter())
+            .flat_map(|group| &group.prs)
+    }
+}
+
 /// Which parts of the open PR came from the cache, so its first load skips them.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Preloaded {
@@ -3283,6 +3333,9 @@ impl App {
             wrote: HashSet::new(),
             open_links: HashMap::new(),
             links_asked: HashMap::new(),
+            manual_generation: 0,
+            background: None,
+            last_input: None,
             unfolded_stacks: HashSet::new(),
             inbox_filter: String::new(),
             clone_repos: Vec::new(),
@@ -3651,11 +3704,60 @@ impl App {
         repos.sort_unstable();
         repos.dedup();
         let generation = self.inbox_generation;
-        repos.retain(|repo| self.links_asked.get(repo) != Some(&generation));
-        for repo in &repos {
-            self.links_asked.insert(repo.clone(), generation);
+        let current: Vec<(String, u64)> = repos
+            .into_iter()
+            .map(|repo| {
+                let rows = self.repo_rows(&repo);
+                (repo, rows)
+            })
+            .collect();
+        // Within one fetch the digest moves as each group lands. The repo's open PRs do
+        // not depend on which group brought its rows, so the digest only catches up.
+        for (repo, rows) in &current {
+            if let Some(last) = self.links_asked.get_mut(repo)
+                && last.generation == generation
+            {
+                last.rows = *rows;
+            }
         }
-        repos
+        let asked: Vec<(String, u64)> = current
+            .into_iter()
+            .filter(|(repo, rows)| match self.links_asked.get(repo) {
+                None => true,
+                Some(last) if last.generation == generation => false,
+                Some(last) => {
+                    last.generation < self.manual_generation
+                        || last.rows != *rows
+                        || generation - last.generation >= LINKS_REUSE_TICKS
+                }
+            })
+            .collect();
+        for (repo, rows) in &asked {
+            let last = LinksAsked {
+                generation,
+                rows: *rows,
+            };
+            self.links_asked.insert(repo.clone(), last);
+        }
+        asked.into_iter().map(|(repo, _)| repo).collect()
+    }
+
+    /// A digest of the branches of a repo's inbox rows. It changes when a row of the
+    /// repo comes, goes or moves to another base.
+    fn repo_rows(&self, repo: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut branches: Vec<(u64, &str, &str)> = self
+            .groups
+            .iter()
+            .flat_map(|group| &group.prs)
+            .filter(|row| row.repo == repo)
+            .map(|row| (row.number, row.base.as_str(), row.head.as_str()))
+            .collect();
+        branches.sort_unstable();
+        branches.dedup();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        branches.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Gives the open PR the stack it sits in, and draws its Overview again when the
@@ -3940,7 +4042,159 @@ impl App {
         self.error = None;
         self.clamp_selection();
         self.inbox_generation += 1;
+        self.manual_generation = self.inbox_generation;
+        self.background = None;
         self.inbox_generation
+    }
+
+    /// Starts a fetch of every group that leaves the screen as it is: the rows, the
+    /// errors and the loading marks. Returns the fetch's number, which `set_group`
+    /// checks.
+    pub fn start_background(&mut self) -> u64 {
+        self.inbox_generation += 1;
+        self.background = Some(Background {
+            generation: self.inbox_generation,
+            groups: vec![None; self.groups.len()],
+            fetched_at: Utc::now(),
+            held: false,
+        });
+        self.inbox_generation
+    }
+
+    /// A background fetch still waits on a group. One that finished and waits for
+    /// you does not count: a newer fetch replaces it.
+    pub fn background_running(&self) -> bool {
+        self.background
+            .as_ref()
+            .is_some_and(|background| !background.complete())
+    }
+
+    pub fn note_input(&mut self, now: std::time::Instant) {
+        self.last_input = Some(now);
+    }
+
+    /// You are reading or typing: a PR is open, a box or menu is open, a filter is
+    /// set, or your last input was moments ago.
+    fn in_use(&self, now: std::time::Instant) -> bool {
+        let recent = self
+            .last_input
+            .is_some_and(|last| now.duration_since(last) < IDLE_AFTER);
+        let overlay = self.prompt.is_some()
+            || self.composer.is_some()
+            || self.show_help
+            || self.theme_menu.is_some()
+            || self.settings_menu.is_some()
+            || self.label_menu.is_some()
+            || self.merge_menu.is_some()
+            || self.open_menu.is_some()
+            || self.editor_menu.is_some()
+            || self.agent_menu.is_some();
+        recent || overlay || !self.filter().is_empty() || matches!(self.screen, Screen::Detail(_))
+    }
+
+    /// A finished background fetch shows when you are not using the inbox; else it
+    /// waits for r or the next screen change.
+    pub fn settle_background(&mut self, now: std::time::Instant) {
+        let in_use = self.in_use(now);
+        let Some(background) = self.background.as_mut() else {
+            return;
+        };
+        if !background.complete() || background.held {
+            return;
+        }
+        if in_use {
+            background.held = true;
+        } else {
+            self.show_background();
+        }
+    }
+
+    /// Puts a finished background fetch on screen. A failed group keeps its rows; the
+    /// next fetch tries it again.
+    fn show_background(&mut self) {
+        let Some(background) = self.background.take_if(|background| background.complete()) else {
+            return;
+        };
+        let selected = self.selected_pr().map(PrSummary::reference);
+        for (index, result) in background.groups.into_iter().enumerate() {
+            match result {
+                Some(Ok(group)) if index < self.groups.len() => self.fill_group(index, group),
+                Some(Err(error)) => {
+                    let title = self.groups.get(index).map_or("", |group| &group.title);
+                    // A message you are reading stays.
+                    self.error.get_or_insert(format!("{title}: {error}"));
+                }
+                _ => {}
+            }
+        }
+        self.fetched_at = Some(background.fetched_at);
+        self.reselect(selected);
+    }
+
+    /// How many PRs a held background fetch changes: new, gone or moved rows.
+    pub fn staged_changes(&self) -> Option<usize> {
+        let background = self
+            .background
+            .as_ref()
+            .filter(|background| background.held)?;
+        let shown: HashMap<PrRef, &PrSummary> = self
+            .groups
+            .iter()
+            .flat_map(|group| &group.prs)
+            .map(|row| (row.reference(), row))
+            .collect();
+        let fetched: HashMap<PrRef, &PrSummary> = background
+            .rows()
+            .map(|row| (row.reference(), row))
+            .collect();
+        let moved = fetched
+            .iter()
+            .filter(|(reference, row)| {
+                shown.get(*reference).is_none_or(|before| {
+                    before.updated_at != row.updated_at
+                        || before.head_oid != row.head_oid
+                        || before.checks != row.checks
+                        || before.merge_state != row.merge_state
+                })
+            })
+            .count();
+        let gone = shown
+            .keys()
+            .filter(|reference| !fetched.contains_key(*reference))
+            .count();
+        Some(moved + gone)
+    }
+
+    /// The open PR learns from a background fetch that GitHub has a newer one.
+    fn flag_open_pr(&mut self) {
+        let fresh = match (&self.background, &self.screen) {
+            (Some(background), Screen::Detail(view)) => background
+                .rows()
+                .find(|row| row.reference() == view.pr)
+                .cloned(),
+            _ => None,
+        };
+        let Some(fresh) = fresh else {
+            return;
+        };
+        let Screen::Detail(view) = &mut self.screen else {
+            return;
+        };
+        let Some(shown) = view.newest_summary() else {
+            return;
+        };
+        let outdated = if fresh.head_oid != shown.head_oid {
+            Some("new commits on GitHub, r reloads")
+        } else if fresh.comments > shown.comments {
+            Some("new comments on GitHub, r reloads")
+        } else if fresh.updated_at > shown.updated_at || fresh.checks != shown.checks {
+            Some("this PR changed on GitHub, r reloads")
+        } else {
+            None
+        };
+        if outdated.is_some() {
+            view.outdated = outdated;
+        }
     }
 
     /// The errors, without repeats, when every group failed and none has rows from
@@ -3971,22 +4225,27 @@ impl App {
         result: Result<Group, String>,
         fetched_at: DateTime<Utc>,
     ) {
+        if let Some(background) = self
+            .background
+            .as_mut()
+            .filter(|background| background.generation == generation)
+        {
+            if let Some(slot) = background.groups.get_mut(index) {
+                *slot = Some(result);
+            }
+            background.fetched_at = fetched_at;
+            if background.complete() {
+                self.flag_open_pr();
+            }
+            return;
+        }
         if generation != self.inbox_generation || index >= self.groups.len() {
             return;
         }
         let selected = self.selected_pr().map(PrSummary::reference);
         self.group_loading[index] = false;
         match result {
-            Ok(mut group) => {
-                // Keep the fold state the user chose.
-                group.collapsed = self.groups[index].collapsed;
-                for row in &group.prs {
-                    if self.wrote.remove(&row.reference()) {
-                        self.seen.record(row);
-                    }
-                }
-                self.groups[index] = group;
-            }
+            Ok(group) => self.fill_group(index, group),
             Err(error) => {
                 self.error = Some(format!("{}: {error}", self.groups[index].title));
                 self.group_errors[index] = Some(error);
@@ -3997,6 +4256,33 @@ impl App {
             self.fetched_at = Some(fetched_at);
         }
         self.reselect(selected);
+    }
+
+    /// A fetched group takes the place of the shown one, keeping the fold you chose.
+    /// A shown row newer than the fetched one stays: a fetch that waited while you
+    /// read can be older than the detail your own comment brought.
+    fn fill_group(&mut self, index: usize, mut group: Group) {
+        group.collapsed = self.groups[index].collapsed;
+        let shown: HashMap<PrRef, &PrSummary> = self
+            .groups
+            .iter()
+            .flat_map(|group| &group.prs)
+            .map(|row| (row.reference(), row))
+            .collect();
+        for row in &mut group.prs {
+            if let Some(newer) = shown
+                .get(&row.reference())
+                .filter(|shown| shown.updated_at > row.updated_at)
+            {
+                *row = (*newer).clone();
+            }
+        }
+        for row in &group.prs {
+            if self.wrote.remove(&row.reference()) {
+                self.seen.record(row);
+            }
+        }
+        self.groups[index] = group;
     }
 
     fn reselect(&mut self, pr: Option<PrRef>) {
@@ -5403,6 +5689,8 @@ impl App {
         }
         self.screen = Screen::Inbox;
         self.error = None;
+        // The screen changes anyway, so the rows that waited move now.
+        self.show_background();
     }
 
     fn inbox_key(&mut self, key: KeyCode) -> Option<Action> {
@@ -6054,6 +6342,192 @@ mod tests {
         );
     }
 
+    /// A background fetch of the one group, with PR 1 updated and PR 3 new.
+    fn tick(app: &mut App) -> u64 {
+        let generation = app.start_background();
+        let mut moved = app.groups[0].prs[0].clone();
+        moved.updated_at += chrono::Duration::minutes(5);
+        let group = Group {
+            prs: vec![moved, app.groups[0].prs[1].clone(), pr(3)],
+            ..app.groups[0].clone()
+        };
+        app.set_group(generation, 0, Ok(group), Utc::now());
+        generation
+    }
+
+    fn numbers(app: &App) -> Vec<u64> {
+        app.groups[0].prs.iter().map(|row| row.number).collect()
+    }
+
+    #[test]
+    fn a_tick_on_an_idle_inbox_shows_at_once() {
+        let mut app = app_with(vec![group("A", &[1, 2], false)]);
+        let now = std::time::Instant::now();
+        app.note_input(now);
+        tick(&mut app);
+        app.settle_background(now + std::time::Duration::from_secs(11));
+        assert_eq!(numbers(&app), [1, 2, 3]);
+        assert_eq!(app.staged_changes(), None);
+    }
+
+    #[test]
+    fn a_tick_while_you_use_the_inbox_waits_and_says_how_many_changed() {
+        let mut app = app_with(vec![group("A", &[1, 2], false)]);
+        let now = std::time::Instant::now();
+        app.note_input(now);
+        tick(&mut app);
+        app.settle_background(now + std::time::Duration::from_secs(2));
+        assert_eq!(numbers(&app), [1, 2], "no row moves under you");
+        assert_eq!(app.staged_changes(), Some(2), "1 moved and 3 is new");
+        app.settle_background(now + std::time::Duration::from_secs(60));
+        assert_eq!(
+            numbers(&app),
+            [1, 2],
+            "the rows wait for r or a screen change"
+        );
+
+        // r fetches again and drops what waited.
+        let configs = [GroupConfig {
+            title: "A".to_string(),
+            query: String::new(),
+            collapsed: false,
+        }];
+        app.start_inbox(&configs);
+        assert_eq!(app.staged_changes(), None);
+    }
+
+    #[test]
+    fn a_tick_while_you_read_a_pr_shows_when_you_go_back() {
+        let mut app = app_with(vec![group("A", &[1, 2], false)]);
+        app.list_state.select(Some(1));
+        app.handle_key(key(KeyCode::Enter));
+        tick(&mut app);
+        app.settle_background(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert_eq!(numbers(&app), [1, 2], "reading a PR holds the inbox");
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(numbers(&app), [1, 2, 3], "the screen change shows them");
+        assert_eq!(
+            app.selected_pr().map(|row| row.number),
+            Some(1),
+            "the selection stays"
+        );
+    }
+
+    #[test]
+    fn a_tick_keeps_the_error_you_are_reading() {
+        let mut app = app_with(vec![group("A", &[1, 2], false)]);
+        app.error = Some("Viewed not saved for a.rs".to_string());
+        let generation = app.start_background();
+        app.set_group(generation, 0, Err("timeout".to_string()), Utc::now());
+        app.settle_background(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert_eq!(app.error.as_deref(), Some("Viewed not saved for a.rs"));
+        assert_eq!(numbers(&app), [1, 2], "a failed group keeps its rows");
+    }
+
+    #[test]
+    fn the_open_pr_says_when_the_inbox_shows_new_commits() {
+        let mut app = app_with(vec![group("A", &[1, 2], false)]);
+        app.list_state.select(Some(1));
+        app.handle_key(key(KeyCode::Enter));
+        let generation = app.start_background();
+        let pushed = PrSummary {
+            head_oid: "pushed".to_string(),
+            updated_at: pr(1).updated_at + chrono::Duration::minutes(5),
+            ..pr(1)
+        };
+        let group = Group {
+            prs: vec![pushed, pr(2)],
+            ..app.groups[0].clone()
+        };
+        app.set_group(generation, 0, Ok(group), Utc::now());
+        let Screen::Detail(view) = &app.screen else {
+            panic!("expected detail screen")
+        };
+        assert_eq!(view.outdated, Some("new commits on GitHub, r reloads"));
+    }
+
+    #[test]
+    fn a_tick_after_the_first_fetch_reuses_its_links() {
+        let mut app = App::new();
+        let configs = [GroupConfig {
+            title: "A".to_string(),
+            query: String::new(),
+            collapsed: false,
+        }];
+        let generation = app.start_inbox(&configs);
+        app.set_group(generation, 0, Ok(stack_group()), Utc::now());
+        assert_eq!(app.take_links_requests(), ["acme/app"]);
+        let links = stack_group().prs.iter().map(Link::from_summary).collect();
+        app.set_open_links("acme/app".to_string(), Ok(links));
+        app.start_background();
+        assert!(
+            app.take_links_requests().is_empty(),
+            "the tick just started"
+        );
+    }
+
+    #[test]
+    fn one_fetch_asks_for_a_repo_once_while_its_groups_land() {
+        let mut app = app_with(vec![stack_group(), group("B", &[], false)]);
+        let configs: Vec<GroupConfig> = ["A", "B"]
+            .iter()
+            .map(|title| GroupConfig {
+                title: title.to_string(),
+                query: String::new(),
+                collapsed: false,
+            })
+            .collect();
+        let generation = app.start_inbox(&configs);
+        app.set_group(generation, 0, Ok(stack_group()), Utc::now());
+        assert_eq!(app.take_links_requests(), ["acme/app"]);
+        let more = Group {
+            title: "B".to_string(),
+            total: 1,
+            prs: vec![stacked(7, "c", "d")],
+            collapsed: false,
+        };
+        app.set_group(generation, 1, Ok(more), Utc::now());
+        assert!(
+            app.take_links_requests().is_empty(),
+            "a second group of the same fetch asks nothing"
+        );
+        app.start_background();
+        assert!(
+            app.take_links_requests().is_empty(),
+            "the rows of the whole fetch count, not the first group's"
+        );
+    }
+
+    #[test]
+    fn a_tick_reuses_the_links_of_a_repo_whose_rows_did_not_move() {
+        let mut app = app_with(vec![stack_group()]);
+        assert_eq!(app.take_links_requests(), ["acme/app"]);
+        let links = stack_group().prs.iter().map(Link::from_summary).collect();
+        app.set_open_links("acme/app".to_string(), Ok(links));
+        let generation = app.start_background();
+        app.set_group(generation, 0, Ok(stack_group()), Utc::now());
+        app.settle_background(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!(app.take_links_requests().is_empty(), "nothing moved");
+
+        // A row of the repo on a new base asks again.
+        let generation = app.start_background();
+        let mut moved = stack_group();
+        moved.prs[1] = stacked(9, "c", "d");
+        app.set_group(generation, 0, Ok(moved), Utc::now());
+        app.settle_background(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert_eq!(app.take_links_requests(), ["acme/app"]);
+
+        // Unchanged rows still ask again after a few ticks, for PRs outside the inbox.
+        for _ in 0..LINKS_REUSE_TICKS {
+            let generation = app.start_background();
+            let mut moved = stack_group();
+            moved.prs[1] = stacked(9, "c", "d");
+            app.set_group(generation, 0, Ok(moved), Utc::now());
+            app.settle_background(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        assert_eq!(app.take_links_requests(), ["acme/app"]);
+    }
+
     #[test]
     fn open_prs_are_fetched_once_for_a_repo_with_a_stacked_row() {
         let mut app = app_with(vec![Group {
@@ -6610,6 +7084,49 @@ mod tests {
             app.seen.is_new(&app.groups[0].prs[0]),
             "a reply after that is news"
         );
+    }
+
+    #[test]
+    fn a_held_tick_never_rolls_back_the_row_your_comment_moved() {
+        let detail = crate::model::tests::sample_detail();
+        let mut app = app_with(vec![group("A", &[detail.summary.number], false)]);
+        let reference = detail.summary.reference();
+        app.groups[0].prs[0] = detail.summary.clone();
+        app.list_state.select(Some(1));
+        app.handle_key(key(KeyCode::Enter));
+        app.set_detail(&reference, Ok(detail.clone()));
+        // A tick lands while you read, with the PR as it was before your comment.
+        let generation = app.start_background();
+        let mut before = group("A", &[detail.summary.number], false);
+        before.prs[0] = detail.summary.clone();
+        app.set_group(generation, 0, Ok(before), Utc::now());
+        app.settle_background(std::time::Instant::now());
+        // You comment, and the PR reloads with it.
+        app.set_written(&reference, Ok(()));
+        let commented = PrSummary {
+            comments: detail.summary.comments + 1,
+            updated_at: detail.summary.updated_at + chrono::Duration::minutes(1),
+            ..detail.summary.clone()
+        };
+        let load = app.start_load(&reference).unwrap();
+        let reloaded = PrDetail {
+            summary: commented.clone(),
+            ..detail.clone()
+        };
+        app.set_loaded_detail(&reference, load, Ok(reloaded));
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(
+            app.groups[0].prs[0].comments, commented.comments,
+            "the older tick row does not replace the newer one"
+        );
+
+        // The next fetch brings the same comment: it is yours, so it is not news.
+        let generation = app.start_background();
+        let mut after = group("A", &[commented.number], false);
+        after.prs[0] = commented.clone();
+        app.set_group(generation, 0, Ok(after), Utc::now());
+        app.settle_background(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert!(!app.seen.is_new(&app.groups[0].prs[0]), "your own comment");
     }
 
     #[test]

@@ -30,6 +30,10 @@ A group shows at most 100 pull requests, the newest ones. Its header says `100 o
 
 Adds `updated:>=<date>` to every query. Remove the key, or set it to `null`, to see older pull requests. Settings (`,`) changes it too; an empty value there means no limit.
 
+### refresh_minutes
+
+Minutes between fetches of the inbox in the background, 5 by default. `0` turns them off. Each fetch runs one search per group, and each search costs 3 points of GitHub's 5,000 an hour. So 5 groups every 5 minutes cost about 180 points an hour. See [Background refresh](how-it-works.md#background-refresh).
+
 ### theme
 
 The color theme. Each one pairs with the `bat` theme of the same name, so code in diffs matches the rest of the screen. bat has no IntelliJ themes, so `darcula` colors code with Visual Studio Dark+ and `intellij_light` with GitHub. For `jetbrains_dark`, revu ships its own theme: it builds it into a `bat` cache under `~/.cache/revu/syntax` the first time, and gives `bat` and the diff renderers that cache, so your own `bat` themes stay as they are.

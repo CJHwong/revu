@@ -66,6 +66,7 @@ pub fn render(frame: &mut Frame, app: &mut App, theme: &Theme, now: DateTime<Utc
         let diff_tab = matches!(view.tab, Tab::Files | Tab::Commits);
         let notice = app.notice.as_deref().filter(|_| diff_tab);
         app.notice_seen |= notice.is_some();
+        let notice = notice.or(view.outdated);
         let status = status_span(
             app.error.as_deref(),
             app.saving,
@@ -592,6 +593,13 @@ fn inbox_status(app: &App, paint: Paint) -> Line<'static> {
         spans.push(paint.span(
             format!(" fetched {}", relative_time(fetched_at, paint.now)),
             theme.muted,
+        ));
+    }
+    if let Some(changed) = app.staged_changes().filter(|changed| *changed > 0) {
+        let prs = if changed == 1 { "PR" } else { "PRs" };
+        spans.push(paint.span(
+            format!("  {changed} {prs} changed, r to show"),
+            theme.accent,
         ));
     }
     // An inbox where every group failed shows the error in full below.
