@@ -641,10 +641,16 @@ fn row_item(
                 .map(|place| (place.position, &stacks.stacks[place.stack]))
                 .filter(|(_, found)| found.complete)
                 .map(|(position, found)| {
+                    let length = found.stack.members.len();
+                    // A rail past a missing PR would run into one that does not sit on
+                    // it, so a group with part of the stack shows the places only.
+                    if !app.stack_whole_in(group_index, found) {
+                        return StackPlace::plain(position, length);
+                    }
                     let marks = found.stack.marks();
                     StackPlace {
                         position,
-                        length: found.stack.members.len(),
+                        length,
                         forked: marks.iter().any(|mark| !mark.is_empty()),
                         mark: marks[position - 1].clone(),
                         below: found.stack.rails_below().swap_remove(position - 1),
@@ -862,6 +868,17 @@ struct StackPlace {
 }
 
 impl StackPlace {
+    /// The place alone, with no rails.
+    fn plain(position: usize, length: usize) -> StackPlace {
+        StackPlace {
+            position,
+            length,
+            mark: String::new(),
+            forked: false,
+            below: String::new(),
+        }
+    }
+
     /// The place, such as ` 5/10 `, padded so every member's place takes one width.
     fn tag(&self) -> String {
         let width = self.length.to_string().len();

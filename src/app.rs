@@ -3656,6 +3656,23 @@ impl App {
         rows
     }
 
+    /// The group shows every PR of the stack, so its rails can draw the true shape.
+    /// With one missing, a rail would run from a PR into one that does not sit on it.
+    pub fn stack_whole_in(&self, group_index: usize, found: &RepoStack) -> bool {
+        let group = &self.groups[group_index];
+        let shown: HashSet<u64> = self
+            .shown_prs(group)
+            .map(|pr_index| &group.prs[pr_index])
+            .filter(|pr| pr.repo == found.repo)
+            .map(|pr| pr.number)
+            .collect();
+        found
+            .stack
+            .members
+            .iter()
+            .all(|member| shown.contains(&member.number))
+    }
+
     /// Whether the stack shows unfolded in this group. A filter unfolds every stack, so
     /// a match never hides inside a folded one.
     pub fn stack_unfolded_in(&self, group_index: usize, found: &RepoStack) -> bool {
@@ -6302,6 +6319,42 @@ mod tests {
         );
         assert_eq!(app.selected_row(), Some(Row::Stack(0, 0)));
         assert_eq!(app.rows().len(), 3);
+    }
+
+    #[test]
+    fn rails_need_every_pr_of_the_stack_in_the_group() {
+        // 1 forks into 2..3 and 4.
+        let forked = || {
+            vec![
+                stacked(1, "main", "a"),
+                stacked(2, "a", "b"),
+                stacked(3, "b", "c"),
+                stacked(4, "a", "d"),
+            ]
+        };
+        let group = |prs: Vec<PrSummary>| Group {
+            title: "A".to_string(),
+            total: prs.len() as u64,
+            prs,
+            collapsed: false,
+        };
+        let links: Vec<Link> = forked().iter().map(Link::from_summary).collect();
+        let whole = |app: &App| {
+            let index = app.stack_index();
+            app.stack_whole_in(0, &index.stacks[0])
+        };
+
+        let mut app = app_with(vec![group(forked())]);
+        app.set_open_links("acme/app".to_string(), Ok(links.clone()));
+        assert!(whole(&app), "every PR is here");
+        app.inbox_filter = "acme/app#4".to_string();
+        assert!(!whole(&app), "a filter that hides some is partial");
+
+        let mut partial = forked();
+        partial.remove(2);
+        let mut app = app_with(vec![group(partial)]);
+        app.set_open_links("acme/app".to_string(), Ok(links));
+        assert!(!whole(&app), "#3 is in another group or none");
     }
 
     #[test]
