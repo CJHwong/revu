@@ -715,7 +715,7 @@ fn stack_lines(
     let secondary = secondary_color(selected, theme);
     // The same cells as a PR row, so each item sits in the column it has there.
     let text_width = width.saturating_sub(badges_width(width < NARROW_INBOX) + 4);
-    let unfolded = app.unfolded_stacks.contains(&found.key()) || !app.filter().is_empty();
+    let unfolded = app.stack_unfolded_in(group_index, found);
     let marker = if unfolded { "  ▾ " } else { "  ▸ " };
     // The bottom PR names the work the rest of the stack builds on.
     let bottom = found
