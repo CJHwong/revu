@@ -61,7 +61,7 @@ A detail fetched for the preview or the open pull request also updates its inbox
 
 ### Background refresh
 
-Every `refresh_minutes`, 5 by default, revu fetches the inbox again. A background fetch never moves a row under you:
+Every `refresh_minutes`, 10 by default, revu fetches the inbox again. A background fetch never moves a row under you:
 
 - When you have pressed no key for 10 seconds on the inbox, the new rows show at once, and the selection stays on its pull request.
 - When you are using the inbox, the rows wait and the top line says how many pull requests changed, such as `3 PRs changed, r to show`. Using the inbox means a key in the last 10 seconds, a filter, or an open menu or box.

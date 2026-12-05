@@ -59,9 +59,9 @@ open_diff: "if command -v delta >/dev/null; then gh pr diff {number} -R {repo} |
 
 # Minutes between fetches of the inbox in the background; 0 turns them off. Each
 # fetch runs one search per group, 3 points each of GitHub's 5,000 an hour, so 5
-# groups every 5 minutes cost about 180. While you read a PR or use the inbox, the
+# groups every 10 minutes cost about 90. While you read a PR or use the inbox, the
 # new rows wait, and the top line says how many PRs changed.
-refresh_minutes: 5
+refresh_minutes: 10
 
 # Diff views for the Files changed and Commits tabs; m switches between them.
 # Each command runs in the repo's clone. {base} and {head} are commits, {paths} is
@@ -776,8 +776,8 @@ mod tests {
     }
 
     #[test]
-    fn the_inbox_refreshes_every_5_minutes_unless_set() {
-        assert_eq!(parse("groups: []\n").unwrap().refresh_minutes, 5);
+    fn the_inbox_refreshes_every_10_minutes_unless_set() {
+        assert_eq!(parse("groups: []\n").unwrap().refresh_minutes, 10);
         let off = parse("refresh_minutes: 0\ngroups: []\n").unwrap();
         assert_eq!(off.refresh_minutes, 0);
     }
