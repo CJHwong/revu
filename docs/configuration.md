@@ -32,7 +32,7 @@ Adds `updated:>=<date>` to every query. Remove the key, or set it to `null`, to 
 
 ### refresh_minutes
 
-Minutes between fetches of the inbox in the background, 5 by default. `0` turns them off. Each fetch runs one search per group, and each search costs 3 points of GitHub's 5,000 an hour. So 5 groups every 5 minutes cost about 180 points an hour. See [Background refresh](how-it-works.md#background-refresh).
+Minutes between fetches of the inbox in the background, 10 by default. `0` turns them off. Each fetch runs one search per group, and each search costs 3 points of GitHub's 5,000 an hour. So 5 groups every 10 minutes cost about 90 points an hour. See [Background refresh](how-it-works.md#background-refresh).
 
 ### theme
 
