@@ -3111,8 +3111,9 @@ pub struct App {
     background: Option<Background>,
     /// Your last key, click or wheel tick.
     last_input: Option<std::time::Instant>,
-    /// The stacks the user unfolded, by repo and bottom PR. A stack starts folded.
-    pub unfolded_stacks: HashSet<(String, u64)>,
+    /// The stacks the user unfolded, by group title, repo and bottom PR. One stack
+    /// can show in several groups, and each folds on its own. A stack starts folded.
+    unfolded_stacks: HashSet<(String, String, u64)>,
     pub list_state: ListState,
     pub screen: Screen,
     pub prompt: Option<Prompt>,
@@ -3642,7 +3643,7 @@ impl App {
                 continue;
             }
             rows.push(Row::Stack(group_index, pr_index));
-            if self.stack_unfolded(index, stack) {
+            if self.stack_unfolded_in(group_index, &index.stacks[stack]) {
                 let mut stacked = members[&stack].clone();
                 stacked.sort_by_key(|member| place(*member).map(|found| found.position));
                 rows.extend(
@@ -3655,9 +3656,19 @@ impl App {
         rows
     }
 
-    /// A filter unfolds every stack, so a match never hides inside a folded one.
-    fn stack_unfolded(&self, index: &StackIndex, stack: usize) -> bool {
-        !self.filter().is_empty() || self.unfolded_stacks.contains(&index.stacks[stack].key())
+    /// Whether the stack shows unfolded in this group. A filter unfolds every stack, so
+    /// a match never hides inside a folded one.
+    pub fn stack_unfolded_in(&self, group_index: usize, found: &RepoStack) -> bool {
+        !self.filter().is_empty()
+            || self
+                .unfolded_stacks
+                .contains(&self.fold_key(group_index, found))
+    }
+
+    /// The stack's identity in a group across refreshes, for its fold state.
+    fn fold_key(&self, group_index: usize, found: &RepoStack) -> (String, String, u64) {
+        let (repo, bottom) = found.key();
+        (self.groups[group_index].title.clone(), repo, bottom)
     }
 
     /// The stacks of every repo the inbox or the open PR shows. A repo whose open PRs
@@ -3837,7 +3848,7 @@ impl App {
         let Row::Stack(_, anchor) = rows[stack_row] else {
             return false;
         };
-        let key = index.stacks[place.stack].key();
+        let key = self.fold_key(group_index, &index.stacks[place.stack]);
         if !self.unfolded_stacks.remove(&key) {
             self.unfolded_stacks.insert(key);
         }
@@ -6291,6 +6302,38 @@ mod tests {
         );
         assert_eq!(app.selected_row(), Some(Row::Stack(0, 0)));
         assert_eq!(app.rows().len(), 3);
+    }
+
+    #[test]
+    fn unfolding_a_stack_in_one_group_leaves_it_folded_in_another() {
+        let other = Group {
+            title: "B".to_string(),
+            ..stack_group()
+        };
+        let mut app = app_with(vec![stack_group(), other]);
+        let stack_row = |app: &App, group: usize| {
+            app.rows()
+                .iter()
+                .position(|row| matches!(row, Row::Stack(found, _) if *found == group))
+                .unwrap()
+        };
+        app.list_state.select(Some(stack_row(&app, 0)));
+        app.handle_key(key(KeyCode::Char(' ')));
+        let unfolded = |app: &App, group: usize| {
+            app.rows()
+                .iter()
+                .any(|row| matches!(row, Row::Pr(found, _) if *found == group))
+        };
+        assert!(unfolded(&app, 0), "the group you pressed in");
+        let loose_rows_in_b = app
+            .rows()
+            .iter()
+            .filter(|row| matches!(row, Row::Pr(1, _)))
+            .count();
+        assert_eq!(
+            loose_rows_in_b, 1,
+            "B shows its folded stack and PR 9 alone"
+        );
     }
 
     #[test]
