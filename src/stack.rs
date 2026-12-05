@@ -118,31 +118,59 @@ impl Stack {
         self.members.iter().map(|member| member.depth).collect()
     }
 
-    /// What goes before each member's title: nothing on the first branch of every
-    /// fork, so a straight chain shows no marks. Each other branch moves one step
-    /// right and starts with `└`.
+    /// What goes before each member's title: a rail for every fork under it. The
+    /// first PR of a branch gets `├`, or `└` on the last branch; the PRs above it on
+    /// the same branch get `│`, or a blank on the last branch. A straight chain has
+    /// no fork, so it shows no marks.
     pub fn marks(&self) -> Vec<String> {
         let depths = self.depths();
-        let mut lanes: Vec<usize> = Vec::with_capacity(depths.len());
-        let mut marks = Vec::with_capacity(depths.len());
-        for (index, &depth) in depths.iter().enumerate() {
-            // Depth first, a member is its parent's first child exactly when it sits
-            // one step deeper than the member before it.
-            let starts_branch = index > 0 && depth <= depths[index - 1];
-            let parent_lane = (0..index)
-                .rev()
-                .find(|&earlier| depths[earlier] + 1 == depth)
-                .map_or(0, |parent| lanes[parent]);
-            let lane = parent_lane + usize::from(starts_branch);
-            lanes.push(lane);
-            marks.push(match lane {
-                0 => String::new(),
-                _ if starts_branch => format!("{}└ ", "  ".repeat(lane - 1)),
-                _ => "  ".repeat(lane),
-            });
+        // Depth first, a member's parent is the nearest earlier one a step shallower.
+        let parents: Vec<Option<usize>> = (0..depths.len())
+            .map(|index| {
+                (0..index)
+                    .rev()
+                    .find(|&earlier| depths[earlier] + 1 == depths[index])
+            })
+            .collect();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); depths.len()];
+        for (index, parent) in parents.iter().enumerate() {
+            if let Some(parent) = parent {
+                children[*parent].push(index);
+            }
         }
-        marks
+        (0..depths.len())
+            .map(|index| rails(index, &parents, &children))
+            .collect()
     }
+}
+
+/// The rails of one member, outermost fork first.
+fn rails(index: usize, parents: &[Option<usize>], children: &[Vec<usize>]) -> String {
+    // Each fork under the member, with the child that starts the member's branch.
+    let mut forks = Vec::new();
+    let mut child = index;
+    while let Some(parent) = parents[child] {
+        if children[parent].len() > 1 {
+            forks.push((parent, child));
+        }
+        child = parent;
+    }
+    forks.reverse();
+    let innermost = forks.len().saturating_sub(1);
+    forks
+        .iter()
+        .enumerate()
+        .map(|(level, &(fork, branch))| {
+            let last = children[fork].last() == Some(&branch);
+            let starts = level == innermost && branch == index;
+            match (starts, last) {
+                (true, false) => "├ ",
+                (true, true) => "└ ",
+                (false, false) => "│ ",
+                (false, true) => "  ",
+            }
+        })
+        .collect()
 }
 
 /// The stacks among one repo's open PRs. A stack is one tree: a bottom PR and every
@@ -298,8 +326,9 @@ pub fn window(depths: &[usize], position: usize, full: bool) -> Vec<Slot> {
     slots
 }
 
-/// The PRs under `current` that two or more PRs sit on. They show where its branch
-/// starts. A straight chain has none.
+/// The PRs under `current` that two or more PRs sit on, and the first PR of each of
+/// their branches, so every rail the card draws shows where it starts. A straight
+/// chain has none.
 fn forks_under(depths: &[usize], current: usize) -> Vec<usize> {
     let Some(&current_depth) = depths.get(current) else {
         return Vec::new();
@@ -311,21 +340,22 @@ fn forks_under(depths: &[usize], current: usize) -> Vec<usize> {
             continue;
         }
         lowest = depths[index];
-        if children(depths, index) > 1 {
+        let branches = children(depths, index);
+        if branches.len() > 1 {
             forks.push(index);
+            forks.extend(branches);
         }
     }
     forks
 }
 
-/// How many PRs sit directly on the member at `index`.
-fn children(depths: &[usize], index: usize) -> usize {
+/// The PRs that sit directly on the member at `index`.
+fn children(depths: &[usize], index: usize) -> Vec<usize> {
     let depth = depths[index];
-    depths[index + 1..]
-        .iter()
-        .take_while(|&&other| other > depth)
-        .filter(|&&other| other == depth + 1)
-        .count()
+    (index + 1..depths.len())
+        .take_while(|&other| depths[other] > depth)
+        .filter(|&other| depths[other] == depth + 1)
+        .collect()
 }
 
 #[cfg(test)]
@@ -407,21 +437,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_second_branch_gets_a_mark() {
+    fn every_pr_after_a_fork_rides_its_branch_rail() {
         let tree = &trees(&[
             link(2503, "main", "rejudge"),
             link(2506, "rejudge", "skill"),
             link(2511, "skill", "owner"),
+            link(2518, "owner", "worker"),
             link(2514, "rejudge", "verdict"),
             link(2520, "verdict", "more"),
         ])[0];
-        assert_eq!(numbers(tree), vec![2503, 2506, 2511, 2514, 2520]);
-        assert_eq!(tree.marks(), vec!["", "", "", "└ ", "  "]);
+        assert_eq!(numbers(tree), vec![2503, 2506, 2511, 2518, 2514, 2520]);
+        assert_eq!(tree.marks(), vec!["", "├ ", "│ ", "│ ", "└ ", "  "]);
         let chain = &trees(&[link(1, "main", "a"), link(2, "a", "b"), link(3, "b", "c")])[0];
         assert!(
             chain.marks().iter().all(String::is_empty),
             "a chain has no marks"
         );
+    }
+
+    #[test]
+    fn a_fork_inside_a_branch_adds_a_rail() {
+        // 1 forks into 2 and 6; 2 forks into 3 and 4; 5 sits on 3.
+        let tree = &trees(&[
+            link(1, "main", "a"),
+            link(2, "a", "b"),
+            link(3, "b", "c"),
+            link(5, "c", "d"),
+            link(4, "b", "e"),
+            link(6, "a", "f"),
+        ])[0];
+        assert_eq!(numbers(tree), vec![1, 2, 3, 5, 4, 6]);
+        assert_eq!(tree.marks(), vec!["", "├ ", "│ ├ ", "│ │ ", "│ └ ", "└ "]);
     }
 
     #[test]
@@ -531,11 +577,16 @@ mod tests {
                 Member(0),
                 Gap(2),
                 Member(3),
-                Gap(3),
+                Member(4),
+                Gap(1),
+                Member(6),
                 Member(7),
                 Member(8),
                 Member(9)
-            ]
+            ],
+            "the fork and the first PR of each of its branches"
         );
+        // #2503 forks into #2506..#2518 and #2514; #2514 is open.
+        assert_eq!(window(&[0, 1, 2, 3, 1], 5, false).len(), 5);
     }
 }
