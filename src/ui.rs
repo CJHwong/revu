@@ -631,7 +631,11 @@ fn row_item(
                 .place(&pr.repo, pr.number)
                 .map(|place| (place.position, &stacks.stacks[place.stack]))
                 .filter(|(_, found)| found.complete)
-                .map(|(position, found)| (position, found.stack.members.len()));
+                .map(|(position, found)| StackPlace {
+                    position,
+                    length: found.stack.members.len(),
+                    mark: found.stack.marks().swap_remove(position - 1),
+                });
             pr_lines(pr, place, app.seen.is_new(pr), width, item.selected, paint).to_vec()
         }
         Row::Stack(group_index, pr_index) => {
@@ -818,9 +822,18 @@ fn secondary_color(selected: bool, theme: &Theme) -> Color {
 /// under the checks. A cell stays when it is empty, and text too long for its cell is
 /// cut, so nothing moves from row to row.
 /// `stack` is the PR's position in its stack, and the stack's length.
+/// Where an inbox row sits in its stack.
+struct StackPlace {
+    /// Counted from 1 at the bottom.
+    position: usize,
+    length: usize,
+    /// The branch mark from `Stack::marks`, empty on a straight chain.
+    mark: String,
+}
+
 fn pr_lines(
     pr: &PrSummary,
-    stack: Option<(usize, usize)>,
+    stack: Option<StackPlace>,
     new: bool,
     width: usize,
     selected: bool,
@@ -831,10 +844,13 @@ fn pr_lines(
     let narrow = width < NARROW_INBOX;
     let badges = Line::from(badge_spans(pr, secondary, narrow, paint));
     let text_width = width.saturating_sub(badges.width() + 4);
-    let tag = stack.map_or_else(String::new, |(position, length)| {
+    let tag = stack.map_or_else(String::new, |place| {
         format!(
-            "{position:>width$}/{length} ",
-            width = length.to_string().len()
+            "{:>width$}/{} {}",
+            place.position,
+            place.length,
+            place.mark,
+            width = place.length.to_string().len()
         )
     });
     let title_width = text_width.saturating_sub(display_width(&tag));
