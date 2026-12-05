@@ -7,6 +7,7 @@ use ratatui::widgets::ListState;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::cache::{Commits, PrCache, Stamp};
 use crate::editor::{Editor, Outcome};
 use crate::file_tree::{self, FileRow};
 use crate::github::RepoLabel;
@@ -416,8 +417,12 @@ pub struct DetailView {
     /// The latest load of the detail and activity. A result from an earlier load, which
     /// can finish after a later one, is dropped.
     pub load: u64,
-    /// The detail came from the inbox preview, so the first load skips fetching it.
-    preloaded: bool,
+    /// What came from the cache, so the first load skips fetching it.
+    preloaded: Preloaded,
+    /// When the latest load started, which stamps the activity it brings.
+    load_started: DateTime<Utc>,
+    /// The stamp of the activity shown, which the code under its threads keeps.
+    activity_stamp: Option<Stamp>,
     /// The inbox row the PR was opened from, which draws the header until the detail
     /// arrives. None for a PR opened by link.
     pub summary: Option<PrSummary>,
@@ -556,7 +561,9 @@ impl DetailView {
         Self {
             pr,
             load: 0,
-            preloaded: false,
+            preloaded: Preloaded::default(),
+            load_started: Utc::now(),
+            activity_stamp: None,
             summary: None,
             detail: None,
             activity: None,
@@ -1585,6 +1592,13 @@ impl DetailView {
 
     fn loaded(&self) -> Option<&PrDetail> {
         self.detail.as_ref()?.as_ref().ok()
+    }
+
+    /// The fetched detail's summary, else the inbox row the PR was opened from.
+    fn newest_summary(&self) -> Option<&PrSummary> {
+        self.loaded()
+            .map(|detail| &detail.summary)
+            .or(self.summary.as_ref())
     }
 
     pub fn loaded_files(&self) -> Option<&Vec<ChangedFile>> {
@@ -3181,65 +3195,30 @@ pub struct App {
     /// The inbox is wide enough for the preview pane, as of the last draw.
     pub preview_shown: bool,
     pub previews: Previews,
+    /// Every PR's fetched detail, activity and files, shared by every view.
+    pub cache: PrCache,
 }
 
 /// How long the selection must rest on a row before the preview fetches it, so holding
 /// j sends no request per row.
 const PREVIEW_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// A preview's fetched detail, or why the fetch failed.
-pub type Preview = Result<Box<PrDetail>, String>;
+pub use crate::cache::Preview;
 
-/// A preview matches its inbox row. The head, the checks and the merge state can change
-/// without moving `updated_at`: a push to the base branch, or a check that finishes.
-fn current(detail: &PrDetail, row: &PrSummary) -> bool {
-    let preview = &detail.summary;
-    preview.updated_at >= row.updated_at
-        && preview.head_oid == row.head_oid
-        && preview.checks == row.checks
-        && preview.merge_state == row.merge_state
-}
-
-/// The preview pane's details, one fetch per PR.
+/// When the preview pane fetches: after the selection rests, once per PR at a time.
+/// The fetched details live in `App::cache`.
 #[derive(Default)]
 pub struct Previews {
-    details: HashMap<PrRef, Preview>,
     /// The row the selection rests on, and since when.
     resting: Option<(PrRef, std::time::Instant)>,
     fetching: HashSet<PrRef>,
 }
 
-impl Previews {
-    pub fn get(&self, pr: &PrRef) -> Option<&Preview> {
-        self.details.get(pr)
-    }
-
-    /// The selected row needs a fetch when it has none, or when the inbox row is newer
-    /// than the fetched detail. A failed fetch waits for the next refresh.
-    fn needs_fetch(&self, row: &PrSummary) -> bool {
-        let reference = row.reference();
-        if self.fetching.contains(&reference) {
-            return false;
-        }
-        match self.details.get(&reference) {
-            None => true,
-            Some(Ok(detail)) => !current(detail, row),
-            Some(Err(_)) => false,
-        }
-    }
-
-    /// The PR's preview when it is as new as the inbox row.
-    fn fresh(&self, row: &PrSummary) -> Option<PrDetail> {
-        match self.details.get(&row.reference()) {
-            Some(Ok(detail)) if current(detail, row) => Some((**detail).clone()),
-            _ => None,
-        }
-    }
-
-    /// A refresh retries the PRs whose preview failed.
-    pub fn forget_failures(&mut self) {
-        self.details.retain(|_, result| result.is_ok());
-    }
+/// Which parts of the open PR came from the cache, so its first load skips them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Preloaded {
+    pub detail: bool,
+    pub activity: bool,
 }
 
 /// Ctrl+L everywhere; Cmd+L only where the terminal reports the Super modifier.
@@ -3310,6 +3289,7 @@ impl App {
             clone_repos_requested: false,
             preview_shown: false,
             previews: Previews::default(),
+            cache: PrCache::default(),
         }
     }
 
@@ -3363,7 +3343,14 @@ impl App {
             return None;
         }
         view.files_requested = true;
-        Some(view.pr.clone())
+        let pr = view.pr.clone();
+        let commits = view.loaded().map(Commits::of);
+        let kept = commits.and_then(|commits| self.cache.files(&pr, &commits));
+        let Some(files) = kept else {
+            return Some(pr);
+        };
+        self.set_files(&pr, Ok(files));
+        None
     }
 
     /// The open PR, when a diff pane needs a local clone that nobody has looked for yet.
@@ -3767,12 +3754,12 @@ impl App {
             return None;
         }
         let row = self.selected_pr()?;
-        if !self.previews.needs_fetch(row) {
+        let reference = row.reference();
+        if self.previews.fetching.contains(&reference) || !self.cache.needs_detail(row) {
             // A later return to a row that needs a fetch starts its wait over.
             self.previews.resting = None;
             return None;
         }
-        let reference = row.reference();
         let previews = &mut self.previews;
         match &previews.resting {
             Some((resting, since)) if *resting == reference => {
@@ -3792,13 +3779,33 @@ impl App {
 
     pub fn set_preview(&mut self, pr: PrRef, result: Preview) {
         self.previews.fetching.remove(&pr);
-        self.previews.details.insert(pr, result);
+        if let Ok(detail) = &result {
+            self.adopt_summary(&detail.summary);
+        }
+        self.cache.put_detail(pr, result);
+    }
+
+    /// A fetch brought a newer summary of a PR than its inbox rows hold, so the rows
+    /// take it. The rows keep their places.
+    fn adopt_summary(&mut self, fresh: &PrSummary) {
+        let selected = self.selected_pr().map(PrSummary::reference);
+        let rows = self
+            .groups
+            .iter_mut()
+            .flat_map(|group| group.prs.iter_mut());
+        for row in rows.filter(|row| row.reference() == fresh.reference()) {
+            if fresh.updated_at >= row.updated_at {
+                *row = fresh.clone();
+            }
+        }
+        // A new base can fold the row into a stack, or out of one.
+        self.reselect(selected);
     }
 
     /// The selected PR's preview, while the selection is on a PR.
     pub fn selected_preview(&self) -> Option<(&PrSummary, Option<&Preview>)> {
         let row = self.selected_pr()?;
-        Some((row, self.previews.get(&row.reference())))
+        Some((row, self.cache.detail(&row.reference())))
     }
 
     /// The filter in use: the prompt's text while you type it, else the kept one.
@@ -4059,6 +4066,7 @@ impl App {
         let load = self.next_load;
         let view = self.view_for(pr)?;
         view.load = load;
+        view.load_started = Utc::now();
         Some(load)
     }
 
@@ -4079,9 +4087,18 @@ impl App {
         load: u64,
         result: Result<PrActivity, String>,
     ) {
-        if self.is_latest_load(pr, load) {
-            self.set_activity(pr, result);
+        if !self.is_latest_load(pr, load) {
+            return;
         }
+        if let Ok(activity) = &result
+            && let Some(view) = self.view_for(pr)
+            && let Some(summary) = view.newest_summary()
+        {
+            let stamp = Stamp::new(view.load_started, summary);
+            view.activity_stamp = Some(stamp.clone());
+            self.cache.put_activity(pr.clone(), stamp, activity.clone());
+        }
+        self.set_activity(pr, result);
     }
 
     pub fn set_loaded_hunks(
@@ -4090,8 +4107,17 @@ impl App {
         load: u64,
         hunks: HashMap<String, Vec<HunkLine>>,
     ) {
-        if self.is_latest_load(pr, load) {
-            self.set_hunks(pr, hunks);
+        if !self.is_latest_load(pr, load) {
+            return;
+        }
+        self.set_hunks(pr, hunks);
+        // The kept activity takes the code too, with the stamp of its own fetch.
+        if let Some(view) = self.view_for(pr)
+            && let Some(stamp) = view.activity_stamp.clone()
+            && let Some(Ok(activity)) = &view.activity
+        {
+            let activity = activity.clone();
+            self.cache.put_activity(pr.clone(), stamp, activity);
         }
     }
 
@@ -4110,11 +4136,21 @@ impl App {
         // r would; the activity of this load stays.
         if before.is_some() && after.is_some() && before != after {
             let activity = view.activity.take();
-            let load = view.load;
+            let (load, started, stamp) = (view.load, view.load_started, view.activity_stamp.take());
             Self::reload(view, &prefs, &renderer_names);
             view.activity = activity;
             view.load = load;
+            view.load_started = started;
+            view.activity_stamp = stamp;
         }
+        if let Ok(detail) = &result {
+            let detail = detail.clone();
+            self.adopt_summary(&detail.summary);
+            self.cache.put_detail(pr.clone(), Ok(Box::new(detail)));
+        }
+        let Some(view) = self.view_for(pr) else {
+            return;
+        };
         view.detail = Some(result);
         view.overview = None;
         self.sync_view_stack();
@@ -5255,6 +5291,7 @@ impl App {
         let reload_on_error = note.as_ref().is_some_and(|note| note.reload_on_error);
         if result.is_ok() || reload_on_error {
             self.reload_after_write = Some(pr.clone());
+            self.cache.forget_activity(pr);
         }
         if result.is_ok() {
             self.wrote.insert(pr.clone());
@@ -5303,27 +5340,53 @@ impl App {
         if let Some(summary) = &summary {
             self.seen.record(summary);
         }
-        let preview = summary.as_ref().and_then(|row| self.previews.fresh(row));
-        view.preloaded = preview.is_some();
+        let detail = summary
+            .as_ref()
+            .and_then(|row| self.cache.fresh_detail(row));
+        let activity = summary
+            .as_ref()
+            .and_then(|row| self.cache.fresh_activity(row));
+        view.preloaded = Preloaded {
+            detail: detail.is_some(),
+            activity: activity.is_some(),
+        };
         view.summary = summary;
         self.screen = Screen::Detail(Box::new(view));
         self.sync_view_stack();
-        if let Some(detail) = preview {
+        if let Some(detail) = detail {
             self.set_detail(&pr, Ok(detail));
+        }
+        if let Some(activity) = activity {
+            self.set_activity(&pr, Ok(activity));
         }
         Action::FetchDetail(pr)
     }
 
-    /// Whether the open PR's detail came from the preview, so its first load fetches
-    /// only the activity. True once per open.
-    pub fn take_preloaded(&mut self, pr: &PrRef) -> bool {
+    /// What the open PR took from the cache, so its first load fetches only the rest.
+    /// Set once per open; a later load fetches everything.
+    pub fn take_preloaded(&mut self, pr: &PrRef) -> Preloaded {
         self.view_for(pr)
-            .is_some_and(|view| std::mem::take(&mut view.preloaded))
+            .map(|view| std::mem::take(&mut view.preloaded))
+            .unwrap_or_default()
+    }
+
+    /// The open PR's file list goes to the cache with the Viewed boxes as you left
+    /// them, so the next open of the same commits shows it at once.
+    fn keep_files(&mut self) {
+        let Screen::Detail(view) = &self.screen else {
+            return;
+        };
+        let (Some(detail), Some(files)) = (view.loaded(), view.loaded_files()) else {
+            return;
+        };
+        let (pr, commits, files) = (view.pr.clone(), Commits::of(detail), files.clone());
+        self.cache.put_files(pr, commits, files);
     }
 
     /// Leaving a PR marks it seen as it is now, your own comments included, and puts
     /// its fresh row in the inbox so the stale one does not read as new.
     fn back_to_inbox(&mut self) {
+        self.keep_files();
         let fresh = match &self.screen {
             Screen::Detail(view) => view.loaded().map(|detail| detail.summary.clone()),
             Screen::Inbox => None,
@@ -6176,50 +6239,135 @@ mod tests {
             "shown at once"
         );
         assert!(
-            app.take_preloaded(&reference),
+            app.take_preloaded(&reference).detail,
             "the first load skips the detail"
         );
-        assert!(!app.take_preloaded(&reference), "a later load fetches it");
+        assert!(
+            !app.take_preloaded(&reference).detail,
+            "a later load fetches it"
+        );
 
         // A row newer than the preview opens without it.
         app.handle_key(key(KeyCode::Char('h')));
         app.groups[0].prs[0].updated_at = detail.summary.updated_at + chrono::Duration::minutes(1);
         app.handle_key(key(KeyCode::Enter));
         assert!(
-            !app.take_preloaded(&reference),
+            !app.take_preloaded(&reference).detail,
             "a stale preview is not used"
         );
     }
 
+    /// An inbox with the sample PR, opened from its row with load 1 running.
+    fn opened_sample() -> (App, PrRef) {
+        let detail = crate::model::tests::sample_detail();
+        let reference = detail.summary.reference();
+        let mut app = app_with(vec![group("A", &[detail.summary.number], false)]);
+        app.groups[0].prs[0] = detail.summary.clone();
+        app.list_state.select(Some(1));
+        app.handle_key(key(KeyCode::Enter));
+        let load = app.start_load(&reference).unwrap();
+        app.set_loaded_detail(&reference, load, Ok(detail));
+        (app, reference)
+    }
+
+    /// Loads the sample activity as if its fetch started an hour after the PR moved.
+    fn load_activity(app: &mut App, reference: &PrRef) {
+        let load = app.start_load(reference).unwrap();
+        let Screen::Detail(view) = &mut app.screen else {
+            panic!("expected detail screen")
+        };
+        view.load_started = app.groups[0].prs[0].updated_at + chrono::Duration::hours(1);
+        let activity = crate::model::tests::sample_activity();
+        app.set_loaded_activity(reference, load, Ok(activity));
+    }
+
     #[test]
-    fn a_preview_is_stale_when_the_merge_state_head_or_checks_move() {
-        let mut detail = crate::model::tests::sample_detail();
-        detail.summary.merge_state = "CLEAN".to_string();
-        let row = detail.summary.clone();
-        assert!(row.checks.is_some(), "a fixture with checks");
-        let mut previews = Previews::default();
-        previews
-            .details
-            .insert(row.reference(), Ok(Box::new(detail)));
-        assert!(previews.fresh(&row).is_some());
-        let changes = [
-            PrSummary {
-                merge_state: "BEHIND".to_string(),
-                ..row.clone()
-            },
-            PrSummary {
-                head_oid: "pushed".to_string(),
-                ..row.clone()
-            },
-            PrSummary {
-                checks: None,
-                ..row.clone()
-            },
-        ];
-        for changed in changes {
-            assert!(previews.fresh(&changed).is_none(), "{changed:?}");
-            assert!(previews.needs_fetch(&changed));
+    fn reopening_an_unchanged_pr_shows_its_activity_without_a_fetch() {
+        let (mut app, reference) = opened_sample();
+        load_activity(&mut app, &reference);
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Enter));
+        let Screen::Detail(view) = &app.screen else {
+            panic!("expected detail screen")
+        };
+        assert!(view.activity.as_ref().is_some_and(Result::is_ok), "at once");
+        let preloaded = app.take_preloaded(&reference);
+        assert!(preloaded.activity && preloaded.detail, "{preloaded:?}");
+
+        // A row that moved since opens without the kept activity.
+        app.handle_key(key(KeyCode::Char('h')));
+        app.groups[0].prs[0].updated_at += chrono::Duration::hours(2);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.take_preloaded(&reference).activity);
+    }
+
+    #[test]
+    fn your_write_drops_the_kept_activity() {
+        let (mut app, reference) = opened_sample();
+        load_activity(&mut app, &reference);
+        app.set_written(&reference, Ok(()));
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            !app.take_preloaded(&reference).activity,
+            "your comment may not move the row"
+        );
+    }
+
+    #[test]
+    fn reopening_the_same_commits_shows_the_files_as_you_left_them() {
+        let (mut app, reference) = opened_sample();
+        let mut file = crate::model::ChangedFile {
+            path: "a.rs".to_string(),
+            additions: 1,
+            deletions: 0,
+            change: "modified".to_string(),
+            viewed: crate::model::ViewedState::Unviewed,
+        };
+        app.set_files(&reference, Ok(vec![file.clone()]));
+        if let Screen::Detail(view) = &mut app.screen
+            && let Some(Ok(files)) = view.files.as_mut()
+        {
+            files[0].viewed = crate::model::ViewedState::Viewed;
         }
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Enter));
+        let load = app.start_load(&reference).unwrap();
+        app.set_loaded_detail(&reference, load, Ok(crate::model::tests::sample_detail()));
+        if let Screen::Detail(view) = &mut app.screen {
+            view.tab = Tab::Files;
+        }
+        assert_eq!(app.take_files_request(), None, "no fetch");
+        let Screen::Detail(view) = &app.screen else {
+            panic!("expected detail screen")
+        };
+        file.viewed = crate::model::ViewedState::Viewed;
+        assert_eq!(view.loaded_files(), Some(&vec![file]));
+    }
+
+    #[test]
+    fn a_fetched_detail_updates_its_inbox_rows_in_place() {
+        let mut app = app_with(vec![group("A", &[1, 2], false)]);
+        let mut detail = crate::model::tests::sample_detail();
+        detail.summary = PrSummary {
+            title: "renamed".to_string(),
+            updated_at: app.groups[0].prs[1].updated_at + chrono::Duration::minutes(1),
+            ..app.groups[0].prs[1].clone()
+        };
+        let reference = detail.summary.reference();
+        app.set_preview(reference.clone(), Ok(Box::new(detail.clone())));
+        assert_eq!(app.groups[0].prs[1].title, "renamed");
+        assert_eq!(app.groups[0].prs[0].number, 1, "rows keep their places");
+
+        // An older fetch never rolls a row back.
+        let older = PrSummary {
+            title: "old".to_string(),
+            updated_at: detail.summary.updated_at - chrono::Duration::hours(1),
+            ..detail.summary.clone()
+        };
+        detail.summary = older;
+        app.set_preview(reference, Ok(Box::new(detail)));
+        assert_eq!(app.groups[0].prs[1].title, "renamed");
     }
 
     #[test]
@@ -6259,7 +6407,7 @@ mod tests {
             None,
             "a failure waits for r"
         );
-        app.previews.forget_failures();
+        app.cache.forget_failures();
         assert_eq!(app.take_preview_request(after(1400)), None);
         assert!(
             app.take_preview_request(after(1800)).is_some(),

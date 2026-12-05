@@ -1,5 +1,6 @@
 mod agent_tab;
 mod app;
+mod cache;
 mod config;
 mod editor;
 mod editor_command;
@@ -1293,7 +1294,7 @@ fn refresh(app: &mut App, session: &mut Session) {
 
 /// One thread per group, so each group shows as soon as its own search returns.
 fn start_inbox_fetch(session: &Session, app: &mut App) {
-    app.previews.forget_failures();
+    app.cache.forget_failures();
     let generation = app.start_inbox(&session.config.groups);
     let updated_since = session
         .config
@@ -1340,9 +1341,12 @@ fn start_load(app: &mut App, session: &Session, pr: PrRef) {
         return;
     };
     let preloaded = app.take_preloaded(&pr);
-    start_activity_fetch(session, pr.clone(), load);
-    // An open from the inbox preview already shows the detail, which costs one call.
-    if !preloaded {
+    // An open from the inbox shows what the cache holds for it; each part kept saves
+    // one call.
+    if !preloaded.activity {
+        start_activity_fetch(session, pr.clone(), load);
+    }
+    if !preloaded.detail {
         start_detail_fetch(session, pr, load);
     }
 }
