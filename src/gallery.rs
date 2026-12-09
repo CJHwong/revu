@@ -227,8 +227,7 @@ fn looks_like_svg(bytes: &[u8]) -> bool {
 
 /// Lays out a mermaid diagram and paints it on white, as large as fits `space` pixels.
 pub fn draw_diagram(source: &str, space: (u32, u32)) -> Result<DynamicImage, String> {
-    let svg = mermaid_rs_renderer::render(source)
-        .map_err(|error| format!("revu cannot draw this diagram ({error})"))?;
+    let svg = crate::mermaid::svg(source)?;
     resvg::usvg::Tree::from_str(&svg, &svg_options())
         .map_err(|error| error.to_string())
         .and_then(|tree| paint(&tree, space))

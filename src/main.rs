@@ -13,6 +13,7 @@ mod highlight;
 mod line_cursor;
 mod line_diff;
 mod markdown;
+mod mermaid;
 mod model;
 mod overview;
 mod repo;
