@@ -4,14 +4,17 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use image::DynamicImage;
 use ratatui::layout::{Rect, Size};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{FontSize, Resize};
+use url::{Host, Url};
 
 use crate::markdown::Visual;
 
@@ -147,17 +150,14 @@ fn cell_size() -> FontSize {
 /// GitHub's token goes only to GitHub's own hosts. An image on any other host is
 /// fetched without it.
 pub fn sends_token(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    let Ok(url) = Url::parse(url) else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = host.rsplit('@').next().unwrap_or_default();
-    let host = host
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    host == "github.com" || host.ends_with(".githubusercontent.com")
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url
+            .host_str()
+            .is_some_and(|host| host == "github.com" || host.ends_with(".githubusercontent.com"))
 }
 
 /// Fetches an image, or draws a diagram, and encodes it for `fit` cells. It runs on a
@@ -271,27 +271,121 @@ fn svg_options() -> resvg::usvg::Options<'static> {
     }
 }
 
-/// Downloads with curl. The token goes in on stdin, so other processes cannot read it
-/// from the command line, and curl drops it when the URL redirects to another host.
+fn public_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let [first, second, third, _] = address.octets();
+            !address.is_private()
+                && !address.is_loopback()
+                && !address.is_link_local()
+                && !address.is_documentation()
+                && first != 0
+                && first < 224
+                && !(first == 100 && (64..=127).contains(&second))
+                && !(first == 192 && second == 0 && matches!(third, 0 | 2))
+                && !(first == 198 && matches!(second, 18 | 19))
+        }
+        IpAddr::V6(address) => {
+            let [first, second, ..] = address.segments();
+            (0x2000..0x4000).contains(&first)
+                && !(first == 0x2001 && second <= 0x1ff)
+                && !(first == 0x2001 && second == 0xdb8)
+                && first != 0x2002
+                && !(0x3fff == first && second < 0x1000)
+        }
+    }
+}
+
+fn image_destination(url: &Url) -> Result<Option<SocketAddr>, String> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err("image URLs must use HTTPS without credentials".to_string());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    match url.host() {
+        Some(Host::Domain(host)) => {
+            let addresses = (host, port)
+                .to_socket_addrs()
+                .map_err(|error| format!("could not resolve image host: {error}"))?;
+            addresses
+                .into_iter()
+                .find(|address| public_address(address.ip()))
+                .map(Some)
+                .ok_or_else(|| "image host has no public address".to_string())
+        }
+        Some(Host::Ipv4(address)) if public_address(address.into()) => Ok(None),
+        Some(Host::Ipv6(address)) if public_address(address.into()) => Ok(None),
+        _ => Err("image host has no public address".to_string()),
+    }
+}
+
+/// Follow redirects one hop at a time so each destination passes the same checks.
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let token = sends_token(url).then(token).flatten();
+    let mut url = Url::parse(url).map_err(|error| format!("invalid image URL: {error}"))?;
+    let origin = url.origin();
+    let github_token = sends_token(url.as_str()).then(token).flatten();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for _ in 0..=5 {
+        let address = image_destination(&url)?;
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err("image download timed out".to_string());
+        }
+        let auth = (url.origin() == origin)
+            .then_some(github_token.as_deref())
+            .flatten();
+        let (body, status, redirect) = fetch_image_response(&url, address, auth, timeout)?;
+        match status {
+            200..=299 => return Ok(body),
+            301 | 302 | 303 | 307 | 308 if !redirect.is_empty() => {
+                url = url
+                    .join(&redirect)
+                    .map_err(|_| "invalid image redirect URL")?;
+            }
+            _ => return Err(format!("image download returned HTTP {status}")),
+        }
+    }
+    Err("too many image redirects".to_string())
+}
+
+type ImageResponse = (Vec<u8>, u16, String);
+
+fn fetch_image_response(
+    url: &Url,
+    address: Option<SocketAddr>,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Result<ImageResponse, String> {
     let mut command = Command::new("curl");
     command.args([
+        "-q",
         "--silent",
         "--show-error",
         "--fail",
-        "--location",
+        "--proto",
+        "=https",
+        "--noproxy",
+        "*",
         "--max-time",
-        "30",
+        &format!("{:.3}", timeout.as_secs_f64().max(0.001)),
         "--max-filesize",
         MAX_BYTES,
+        "--write-out",
+        "\n%{http_code}\n%{redirect_url}",
     ]);
+    if let (Some(address), Some(host)) = (address, url.host_str()) {
+        // Pin the chosen address so curl cannot resolve a different one.
+        let ip = match address.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        command.args(["--resolve", &format!("{host}:{}:{ip}", address.port())]);
+    }
     if token.is_some() {
         command.args(["--header", "@-"]);
     }
     command
         .arg("--")
-        .arg(url)
+        .arg(url.as_str())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -306,10 +400,21 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
         .wait_with_output()
         .map_err(|error| format!("curl failed: {error}"))?;
     if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("download failed: {}", reason.trim()));
+        return Err(format!("image download failed ({})", output.status));
     }
-    Ok(output.stdout)
+    let mut parts = output.stdout.rsplitn(3, |byte| *byte == b'\n');
+    let invalid = || "curl returned invalid image response metadata".to_string();
+    let redirect = std::str::from_utf8(parts.next().ok_or_else(invalid)?)
+        .map_err(|_| invalid())?
+        .to_owned();
+    let status = std::str::from_utf8(parts.next().ok_or_else(invalid)?)
+        .ok()
+        .and_then(|status| status.parse().ok())
+        .ok_or_else(invalid)?;
+    let body_len = parts.next().ok_or_else(invalid)?.len();
+    let mut body = output.stdout;
+    body.truncate(body_len);
+    Ok((body, status, redirect))
 }
 
 /// gh's token, read once. Without it, GitHub's private images fail with 404.
@@ -458,5 +563,13 @@ mod tests {
             "never over plain http"
         );
         assert!(!sends_token("https://notgithubusercontent.com/a.png"));
+    }
+
+    #[test]
+    fn the_image_address_policy_accepts_public_connections() {
+        assert!(public_address("1.1.1.1".parse().unwrap()));
+        assert!(public_address("2606:4700::1111".parse().unwrap()));
+        assert!(!public_address("192.168.1.1".parse().unwrap()));
+        assert!(!public_address("::1".parse().unwrap()));
     }
 }
