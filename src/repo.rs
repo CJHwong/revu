@@ -29,6 +29,9 @@ pub struct LocalRepo {
     pub dir: PathBuf,
     /// New path to old path, for files the PR renamed.
     pub renames: HashMap<String, String>,
+    /// The merge base of the PR's base and head commits, which the old side of the
+    /// three-dot diff uses.
+    pub merge_base: String,
 }
 
 pub fn expand_home(path: &str) -> PathBuf {
@@ -155,6 +158,7 @@ pub fn fetch_pr(
         "fetch",
         "--no-tags",
         "--no-write-fetch-head",
+        "--refmap=",
         "origin",
         &head_spec,
         &base_spec,
@@ -168,6 +172,24 @@ pub fn fetch_pr(
     Ok(())
 }
 
+/// The merge base of the PR's base and head commits, which the old side of a three-dot
+/// diff uses. A shallow clone without the shared history is an error, never a fallback.
+pub fn merge_base(dir: &Path, base_oid: &str, head_oid: &str) -> Result<String> {
+    let output = git(dir, &["merge-base", base_oid, head_oid])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "cannot find the merge base of {base_oid} and {head_oid}; the clone may be shallow or missing history: {}",
+            stderr.trim()
+        );
+    }
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if oid.is_empty() {
+        bail!("git merge-base returned no commit for {base_oid} and {head_oid}");
+    }
+    Ok(oid)
+}
+
 fn has_commit(dir: &Path, oid: &str) -> bool {
     let object = format!("{oid}^{{commit}}");
     git(dir, &["cat-file", "-e", &object]).is_ok_and(|output| output.status.success())
@@ -176,7 +198,18 @@ fn has_commit(dir: &Path, oid: &str) -> bool {
 /// GitHub's file list carries no previous name, so renames come from the local diff.
 pub fn renames(dir: &Path, base_oid: &str, head_oid: &str) -> Result<HashMap<String, String>> {
     let range = format!("{base_oid}...{head_oid}");
-    let output = git(dir, &["diff", "--name-status", "-M", "-z", &range])?;
+    let output = git(
+        dir,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "-M",
+            "-z",
+            &range,
+        ],
+    )?;
     ensure_success(&output, "git diff --name-status")?;
     Ok(parse_renames(&output.stdout))
 }
@@ -239,11 +272,27 @@ pub fn grep(dir: &Path, commit: &str, query: &str) -> Result<Vec<GrepHit>> {
     let stdout = child.stdout.take().context("read git grep output")?;
     let prefix = format!("{commit}:");
     let mut hits = Vec::new();
-    for record in BufReader::new(stdout).split(b'\n') {
-        hits.extend(parse_grep_record(
-            &record.context("read git grep output")?,
-            &prefix,
-        ));
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let mut path = Vec::new();
+        if reader
+            .read_until(0, &mut path)
+            .context("read git grep output")?
+            == 0
+        {
+            break;
+        }
+        let mut line = Vec::new();
+        reader
+            .read_until(0, &mut line)
+            .context("read git grep output")?;
+        let mut text = Vec::new();
+        reader
+            .read_until(b'\n', &mut text)
+            .context("read git grep output")?;
+        if let Some(hit) = parse_grep_parts(&path, &line, &text, &prefix) {
+            hits.push(hit);
+        }
         if hits.len() == MAX_GREP_HITS {
             // Enough to show; git's exit status no longer matters.
             let _ = child.kill();
@@ -291,7 +340,9 @@ pub fn definitions(
         .iter()
         .map(|extension| format!("*.{extension}"))
         .collect();
-    let mut args = vec!["grep", "-l", "-w", "-F", "-I", "-e", name, commit, "--"];
+    let mut args = vec![
+        "grep", "-l", "-z", "-w", "-F", "-I", "-e", name, commit, "--",
+    ];
     args.extend(globs.iter().map(String::as_str));
     let output = git(dir, &args)?;
     // git grep exits 1 when nothing matches.
@@ -299,9 +350,13 @@ pub fn definitions(
         ensure_success(&output, "git grep")?;
     }
     let prefix = format!("{commit}:");
-    let mut paths: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix(&prefix).map(str::to_string))
+    let mut paths: Vec<String> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|field| {
+            let field = String::from_utf8_lossy(field);
+            field.strip_prefix(&prefix).map(str::to_string)
+        })
         .collect();
     paths.sort_by_key(|path| !changed.contains(path));
     let capped = paths.len() > MAX_DEFINITION_FILES;
@@ -349,54 +404,92 @@ fn definitions_in(files: &[(String, String)], name: &str) -> Vec<GrepHit> {
 }
 
 /// Many files at a commit in one `git cat-file --batch`, rather than a git per file.
+/// Paths with a newline cannot share the line-based request, so those use `git show`.
 fn read_files(dir: &Path, commit: &str, paths: &[String]) -> Result<Vec<(String, String)>> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| git_spawn_error(error, "git cat-file"))?;
-    let mut stdin = child.stdin.take().context("open git cat-file's input")?;
-    let request: String = paths
+    let simple: Vec<&String> = paths
         .iter()
-        .map(|path| format!("{commit}:{path}\n"))
+        .filter(|path| !path.contains(['\n', '\r']))
         .collect();
-    // Write from another thread: git fills its output pipe while it reads the list.
-    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
-    let mut stdout = BufReader::new(child.stdout.take().context("read git cat-file")?);
-    let mut files = Vec::new();
-    for path in paths {
-        let mut header = String::new();
-        stdout.read_line(&mut header).context("read git cat-file")?;
-        // "<oid> blob <size>", or "<name> missing".
-        let Some(size) = header
-            .split_whitespace()
-            .nth(2)
-            .and_then(|size| size.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        let mut body = vec![0; size + 1];
-        stdout.read_exact(&mut body).context("read git cat-file")?;
-        body.pop();
-        files.push((path.clone(), String::from_utf8_lossy(&body).into_owned()));
+    let mut by_path: HashMap<String, String> = HashMap::new();
+    if !simple.is_empty() {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| git_spawn_error(error, "git cat-file"))?;
+        let mut stdin = child.stdin.take().context("open git cat-file's input")?;
+        let request: String = simple
+            .iter()
+            .map(|path| format!("{commit}:{path}\n"))
+            .collect();
+        // Write from another thread: git fills its output pipe while it reads the list.
+        let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+        let mut stdout = BufReader::new(child.stdout.take().context("read git cat-file")?);
+        for path in &simple {
+            let mut header = String::new();
+            stdout.read_line(&mut header).context("read git cat-file")?;
+            // "<oid> blob <size>", or "<name> missing".
+            let Some(size) = header
+                .split_whitespace()
+                .nth(2)
+                .and_then(|size| size.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            let mut body = vec![0; size + 1];
+            stdout.read_exact(&mut body).context("read git cat-file")?;
+            body.pop();
+            by_path.insert((*path).clone(), String::from_utf8_lossy(&body).into_owned());
+        }
+        let _ = writer.join();
+        child.wait().context("wait for git cat-file")?;
     }
-    let _ = writer.join();
-    child.wait().context("wait for git cat-file")?;
-    Ok(files)
+    for path in paths {
+        if by_path.contains_key(path) || !path.contains(['\n', '\r']) {
+            continue;
+        }
+        if let Ok(text) = show_file(dir, commit, path) {
+            by_path.insert(path.clone(), text);
+        }
+    }
+    Ok(paths
+        .iter()
+        .filter_map(|path| by_path.remove(path).map(|text| (path.clone(), text)))
+        .collect())
 }
 
 /// Parses one `git grep -n -z <commit>` record: `<commit>:<path>\0<line>\0<text>`.
+#[cfg(test)]
 pub fn parse_grep_record(record: &[u8], prefix: &str) -> Option<GrepHit> {
     let record = String::from_utf8_lossy(record);
     let mut fields = record.splitn(3, '\0');
-    let path = fields.next()?.strip_prefix(prefix)?.to_string();
-    let line = fields.next()?.parse().ok()?;
-    let text = fields.next().unwrap_or_default().to_string();
-    Some(GrepHit { path, line, text })
+    let path = fields.next()?;
+    let line = fields.next()?;
+    let text = fields.next().unwrap_or_default();
+    let path = path.strip_prefix(prefix)?;
+    let line = line.parse().ok()?;
+    Some(GrepHit {
+        path: path.to_string(),
+        line,
+        text: text.to_string(),
+    })
+}
+
+fn parse_grep_parts(path: &[u8], line: &[u8], text: &[u8], prefix: &str) -> Option<GrepHit> {
+    let path = std::str::from_utf8(path.strip_suffix(&[0])?).ok()?;
+    let line = std::str::from_utf8(line.strip_suffix(&[0])?).ok()?;
+    let path = path.strip_prefix(prefix)?;
+    let line = line.parse().ok()?;
+    let text = String::from_utf8_lossy(text.strip_suffix(b"\n").unwrap_or(text)).into_owned();
+    Some(GrepHit {
+        path: path.to_string(),
+        line,
+        text,
+    })
 }
 
 /// The file's full text at `commit`, for reading code the diff does not show.
@@ -519,22 +612,76 @@ pub fn pr_worktree(
     Ok((dir, None))
 }
 
+fn read_gitdir(dir: &Path) -> Option<PathBuf> {
+    let dotgit = dir.join(".git");
+    if dotgit.is_dir() {
+        return Some(dotgit);
+    }
+    let text = fs::read_to_string(&dotgit).ok()?;
+    let value = text.trim().strip_prefix("gitdir:")?.trim();
+    let path = PathBuf::from(value);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        dir.join(path)
+    })
+}
+
+fn packed_ref(gitdir: &Path, name: &str) -> Option<String> {
+    let text = fs::read_to_string(gitdir.join("packed-refs")).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, reference)) = line.split_once(' ')
+            && reference == name
+        {
+            return Some(oid.to_string());
+        }
+    }
+    None
+}
+
+fn checkout_from_files(dir: &Path) -> Option<(String, Option<String>)> {
+    let gitdir = read_gitdir(dir)?;
+    let head = fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        let oid = fs::read_to_string(gitdir.join(reference))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .or_else(|| packed_ref(&gitdir, reference))?;
+        return Some((
+            oid,
+            reference.strip_prefix("refs/heads/").map(str::to_string),
+        ));
+    }
+    (head.len() >= 40 && head.chars().all(|character| character.is_ascii_hexdigit()))
+        .then(|| (head.to_string(), None))
+}
+
 /// What the clone has checked out when it is not `commit`: its branch, else the short
-/// commit. None when it is `commit`, or when git cannot tell.
+/// commit. None when it is `commit`, or when git cannot tell. The normal case reads
+/// `.git/HEAD` directly, avoiding two subprocesses on the handoff key path.
 pub fn checked_out_elsewhere(dir: &Path, commit: &str) -> Option<String> {
-    let head = git(dir, &["rev-parse", "HEAD"])
-        .ok()
-        .filter(|output| output.status.success())?;
-    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    let (head, branch) = match checkout_from_files(dir) {
+        Some(found) => found,
+        None => {
+            let head = git(dir, &["rev-parse", "HEAD"])
+                .ok()
+                .filter(|output| output.status.success())?;
+            let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+            let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
+            let branch = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+            (head, (!branch.is_empty()).then_some(branch))
+        }
+    };
     if head == commit || head.len() < 7 {
         return None;
     }
-    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).ok()?;
-    let branch = String::from_utf8_lossy(&branch.stdout).trim().to_string();
-    Some(match branch.is_empty() {
-        true => head[..7].to_string(),
-        false => branch,
-    })
+    Some(branch.unwrap_or_else(|| head[..7].to_string()))
 }
 
 /// Replaces each `{name}` with its value. Values must already be quoted for the shell.
@@ -587,40 +734,59 @@ const SIDE_BY_SIDE_MIN_WIDTH: u16 = 100;
 pub fn run_renderer(dir: &Path, command: &str, width: u16) -> Result<Vec<u8>> {
     let mut shell = Command::new("sh");
     shell.arg("-c").arg(command).current_dir(dir);
+    shell.env("GIT_LITERAL_PATHSPECS", "1");
     crate::syntax_theme::apply(&mut shell);
     if width < SIDE_BY_SIDE_MIN_WIDTH && std::env::var_os("DFT_DISPLAY").is_none() {
         shell.env("DFT_DISPLAY", "inline");
     }
     let output = shell.output().context("run the diff renderer")?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    // Some diff tools exit 1 when files differ, so output counts as success.
-    if !output.stdout.is_empty() {
-        return Ok(output.stdout);
-    }
-    match missing_program(&stderr) {
-        // Every renderer needs git, so m has nothing to switch to.
-        Some("git") => bail!("git is not installed, so no diff can show. To add it: {GIT_INSTALL}"),
-        Some(program) => bail!(
-            "{program} {NOT_INSTALLED}, so this renderer cannot run. m switches to another one."
-        ),
-        None => {}
-    }
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    // `sh` reports the last command's status. When git fails inside a pipeline such as
-    // `git diff ... | delta`, delta exits 0 and prints nothing, so stderr is the only
-    // sign of what broke.
-    if output.status.success() && lines.is_empty() {
+    let code = output.status.code();
+    let git_error = lines
+        .iter()
+        .any(|line| line.starts_with("fatal:") || line.starts_with("error:"));
+    if code.is_none() {
+        bail!("the renderer was terminated by a signal{}", said(&lines));
+    }
+    let success = output.status.success()
+        || (code == Some(1) && !output.stdout.is_empty() && lines.is_empty());
+    if success && !git_error {
+        // Some diff tools exit 1 when files differ, and a pipeline's first stage can
+        // fail while its last stage exits 0. Git errors on stderr still fail the render.
         return Ok(output.stdout);
     }
-    let reason = match output.status.success() {
-        true => "the renderer printed no diff, and said".to_string(),
-        false => format!("renderer exited with {}", output.status),
+    if output.stdout.is_empty() {
+        match missing_program(&stderr) {
+            // Every renderer needs git, so m has nothing to switch to.
+            Some("git") => {
+                bail!("git is not installed, so no diff can show. To add it: {GIT_INSTALL}")
+            }
+            Some(program) => bail!(
+                "{program} {NOT_INSTALLED}, so this renderer cannot run. m switches to another one."
+            ),
+            None => {}
+        }
+    }
+    let reason = if output.stdout.is_empty() && code == Some(0) {
+        "the renderer printed no diff, and said".to_string()
+    } else if git_error {
+        "the renderer failed".to_string()
+    } else {
+        format!("renderer exited with {}", output.status)
     };
-    bail!("{reason}:\n{}", lines.join("\n"))
+    bail!("{reason}:{}", said(&lines))
+}
+
+fn said(lines: &[&str]) -> String {
+    match lines.is_empty() {
+        true => String::new(),
+        false => format!("\n{}", lines.join("\n")),
+    }
 }
 
 /// The program the shell could not find, from bash's "sh: delta: command not found",
@@ -637,17 +803,80 @@ fn missing_program(stderr: &str) -> Option<&str> {
 /// The changed files whose diff holds `query`, ignoring case, each with the number of
 /// lines that hold it, in git's order. It reads the plain diff once, so it covers files
 /// no renderer has drawn yet.
+fn stream_diff(dir: &Path, base: &str, head: &str) -> Result<std::process::Child> {
+    let range = format!("{base}...{head}");
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &range,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| git_spawn_error(error, "git diff"))
+}
+
+fn read_diff_lines(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    mut on_line: impl FnMut(&str),
+) -> Result<()> {
+    let mut child = stream_diff(dir, base, head)?;
+    let stdout = child.stdout.take().context("read git diff output")?;
+    let stderr = child.stderr.take();
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_string(&mut text);
+        }
+        text
+    });
+    let mut reader = BufReader::new(stdout);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        let read = reader
+            .read_until(b'\n', &mut buffer)
+            .context("read git diff output")?;
+        if read == 0 {
+            break;
+        }
+        if buffer.ends_with(b"\n") {
+            buffer.pop();
+            if buffer.ends_with(b"\r") {
+                buffer.pop();
+            }
+        }
+        let line = String::from_utf8_lossy(&buffer);
+        on_line(&line);
+    }
+    let status = child.wait()?;
+    let stderr = errors.join().unwrap_or_default();
+    if !status.success() {
+        bail!("git diff failed ({status}): {}", stderr.trim());
+    }
+    Ok(())
+}
+
 pub fn files_with_text(
     dir: &Path,
     base: &str,
     head: &str,
     query: &str,
 ) -> Result<Vec<(String, usize)>> {
-    let range = format!("{base}...{head}");
-    let output = git(dir, &["diff", "--no-color", "--no-ext-diff", &range])?;
-    ensure_success(&output, "git diff")?;
-    let diff = String::from_utf8_lossy(&output.stdout);
-    Ok(count_lines_with(&diff, &crate::find::Pattern::parse(query)))
+    let pattern = crate::find::Pattern::parse(query);
+    let mut counter = DiffLineCounter::default();
+    read_diff_lines(dir, base, head, |line| counter.push(line, &pattern))?;
+    Ok(counter.finish())
 }
 
 /// The words of the PR's changed lines, the most used first, for the find prompt to
@@ -656,7 +885,18 @@ pub fn files_with_text(
 /// One file's plain diff, which select lines turns into numbered rows.
 pub fn file_diff(dir: &Path, base: &str, head: &str, paths: &[String]) -> Result<String> {
     let range = format!("{base}...{head}");
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", range.as_str(), "--"];
+    let mut args = vec![
+        "-c",
+        "core.quotepath=false",
+        "--literal-pathspecs",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        range.as_str(),
+        "--",
+    ];
     args.extend(paths.iter().map(String::as_str));
     let output = git(dir, &args)?;
     ensure_success(&output, "git diff")?;
@@ -664,21 +904,14 @@ pub fn file_diff(dir: &Path, base: &str, head: &str, paths: &[String]) -> Result
 }
 
 pub fn diff_words(dir: &Path, base: &str, head: &str) -> Result<Vec<String>> {
-    let range = format!("{base}...{head}");
-    let output = git(dir, &["diff", "--no-color", "--no-ext-diff", &range])?;
-    ensure_success(&output, "git diff")?;
-    let diff = String::from_utf8_lossy(&output.stdout);
-    let mut words = changed_words(&diff);
-    for name in file_names(&diff) {
-        if !words.contains(&name) {
-            words.push(name);
-        }
-    }
-    Ok(words)
+    let mut words = WordAccumulator::default();
+    read_diff_lines(dir, base, head, |line| words.push(line))?;
+    Ok(words.finish())
 }
 
 /// Every word find can land on in the diff: the changed lines' words first, then the
 /// context lines', each group most used first.
+#[cfg(test)]
 fn changed_words(diff: &str) -> Vec<String> {
     let header = |line: &&str| line.starts_with("+++") || line.starts_with("---");
     let changed = diff
@@ -696,6 +929,7 @@ fn changed_words(diff: &str) -> Vec<String> {
 
 /// The words of 4 or more characters in lines that start with a diff mark, most used
 /// first.
+#[cfg(test)]
 fn most_used_words<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for line in lines {
@@ -713,17 +947,157 @@ fn most_used_words<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
         .collect()
 }
 
+/// The path on a `diff --git` line, unquoted when Git quotes it. This is a fallback for
+/// real diffs whose `---` and `+++` headers follow; those headers give the exact path.
+pub(crate) fn diff_git_path(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("diff --git ")?;
+    if rest.starts_with('"') {
+        let (old, after) = quoted_token(rest)?;
+        let after = after.strip_prefix(' ')?;
+        let (new, _) = match quoted_token(after) {
+            Some((new, rest)) => (new, rest),
+            None => (unquote_git_path(after), ""),
+        };
+        return Some(
+            new.strip_prefix("b/")
+                .or_else(|| old.strip_prefix("a/"))
+                .unwrap_or(&new)
+                .to_string(),
+        );
+    }
+    let (_, new) = rest.rsplit_once(" b/")?;
+    Some(new.to_string())
+}
+
+fn quoted_token(text: &str) -> Option<(String, &str)> {
+    if !text.starts_with('"') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut index = 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'"' => {
+                let token = &text[..=index];
+                return Some((unquote_git_path(token), &text[index + 1..]));
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Git's C-style quoted path, such as `"a/caf\303\251.rs"`, as its actual text.
+pub(crate) fn unquote_git_path(value: &str) -> String {
+    if !value.starts_with('"') || !value.ends_with('"') || value.len() < 2 {
+        return value.to_string();
+    }
+    let inner = &value.as_bytes()[1..value.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut index = 0;
+    while index < inner.len() {
+        if inner[index] != b'\\' {
+            out.push(inner[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&escaped) = inner.get(index) else {
+            break;
+        };
+        index += 1;
+        match escaped {
+            b'a' => out.push(7),
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'n' => out.push(10),
+            b'r' => out.push(13),
+            b't' => out.push(9),
+            b'v' => out.push(11),
+            b'\\' => out.push(b'\\'),
+            b'"' => out.push(b'"'),
+            b'0'..=b'7' => {
+                let mut byte = u32::from(escaped - b'0');
+                let mut digits = 1;
+                while digits < 3
+                    && inner
+                        .get(index)
+                        .is_some_and(|next| (b'0'..=b'7').contains(next))
+                {
+                    byte = byte * 8 + u32::from(inner[index] - b'0');
+                    index += 1;
+                    digits += 1;
+                }
+                out.push(byte as u8);
+            }
+            other => out.push(other),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `--- a/path` or `+++ b/path`: outer Some when the line is a marker, inner None for
+/// `/dev/null`.
+pub(crate) fn diff_marker_path(line: &str, marker: &str, prefix: &str) -> Option<Option<String>> {
+    let value = line.strip_prefix(marker)?;
+    let value = value.strip_suffix('\t').unwrap_or(value);
+    if value == "/dev/null" {
+        return Some(None);
+    }
+    let path = unquote_git_path(value);
+    Some(Some(path.strip_prefix(prefix).unwrap_or(&path).to_string()))
+}
+
+/// Each changed file's path, from the diff headers, with quoted paths unquoted. The
+/// hunk content is not mistaken for headers.
+#[cfg(test)]
+fn diff_paths(diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut old = None;
+    let mut headers = false;
+    for line in diff.lines() {
+        if let Some(path) = diff_git_path(line) {
+            paths.push(path);
+            old = None;
+            headers = true;
+            continue;
+        }
+        if headers {
+            if let Some(found) = diff_marker_path(line, "--- ", "a/") {
+                old = found;
+                continue;
+            }
+            if let Some(found) = diff_marker_path(line, "+++ ", "b/") {
+                let path = found.or_else(|| old.take());
+                match (paths.last_mut(), path) {
+                    (Some(last), Some(path)) => *last = path,
+                    (None, Some(path)) => paths.push(path),
+                    _ => {}
+                }
+                headers = false;
+                continue;
+            }
+            if line.starts_with("@@")
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+            {
+                headers = false;
+            }
+        }
+    }
+    paths
+}
+
 /// Each changed file's path, file name and folder names, so find completes them too.
 /// They come after the code words: those hold no dot or slash, so typing one picks a
 /// file name.
+#[cfg(test)]
 fn file_names(diff: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let paths = diff.lines().filter_map(|line| {
-        let paths = line.strip_prefix("diff --git ")?;
-        Some(paths.rsplit_once(" b/").map_or(paths, |(_, path)| path))
-    });
-    for path in paths {
-        let pieces = std::iter::once(path).chain(path.split('/'));
+    for path in diff_paths(diff) {
+        let pieces = std::iter::once(path.as_str()).chain(path.split('/'));
         for piece in pieces.filter(|piece| piece.chars().count() >= 3) {
             if !names.iter().any(|name| name == piece) {
                 names.push(piece.to_string());
@@ -733,13 +1107,177 @@ fn file_names(diff: &str) -> Vec<String> {
     names
 }
 
+#[derive(Default)]
+struct DiffLineCounter {
+    found: Vec<(String, usize)>,
+    old: Option<String>,
+    headers: bool,
+}
+
+impl DiffLineCounter {
+    fn push(&mut self, line: &str, pattern: &crate::find::Pattern) {
+        if let Some(path) = diff_git_path(line) {
+            self.found.push((path, 0));
+            self.old = None;
+            self.headers = true;
+            return;
+        }
+        if self.headers {
+            if let Some(found_old) = diff_marker_path(line, "--- ", "a/") {
+                self.old = found_old;
+                return;
+            }
+            if let Some(found_new) = diff_marker_path(line, "+++ ", "b/") {
+                if let Some((path, _)) = self.found.last_mut()
+                    && let Some(actual) = found_new.or_else(|| self.old.take())
+                {
+                    *path = actual;
+                }
+                self.headers = false;
+                return;
+            }
+            if line.starts_with("@@")
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+            {
+                self.headers = false;
+            } else {
+                return;
+            }
+        }
+        if pattern.matches_raw(line)
+            && let Some((_, count)) = self.found.last_mut()
+        {
+            *count += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<(String, usize)> {
+        self.found.retain(|(_, count)| *count > 0);
+        self.found
+    }
+}
+
+#[derive(Default)]
+struct WordAccumulator {
+    changed: HashMap<String, usize>,
+    context: HashMap<String, usize>,
+    paths: Vec<String>,
+    old: Option<String>,
+    headers: bool,
+}
+
+impl WordAccumulator {
+    fn push(&mut self, line: &str) {
+        if let Some(path) = diff_git_path(line) {
+            self.paths.push(path);
+            self.old = None;
+            self.headers = true;
+            return;
+        }
+        if self.headers {
+            if let Some(found_old) = diff_marker_path(line, "--- ", "a/") {
+                self.old = found_old;
+                return;
+            }
+            if let Some(found_new) = diff_marker_path(line, "+++ ", "b/") {
+                if let Some(path) = self.paths.last_mut()
+                    && let Some(actual) = found_new.or_else(|| self.old.take())
+                {
+                    *path = actual;
+                }
+                self.headers = false;
+                return;
+            }
+            if line.starts_with("@@")
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+            {
+                self.headers = false;
+            } else {
+                return;
+            }
+        }
+        let (map, text) = match line.as_bytes().first() {
+            Some(b'+' | b'-') => (&mut self.changed, &line[1..]),
+            Some(b' ') => (&mut self.context, &line[1..]),
+            _ => return,
+        };
+        let words =
+            text.split(|character: char| !(character.is_alphanumeric() || character == '_'));
+        for word in words.filter(|word| word.chars().count() >= 4) {
+            match map.get_mut(word) {
+                Some(count) => *count += 1,
+                None => {
+                    map.insert(word.to_string(), 1);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<String> {
+        let ordered = |counts: HashMap<String, usize>| -> Vec<String> {
+            let mut entries: Vec<(String, usize)> = counts.into_iter().collect();
+            entries.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+            entries.into_iter().map(|(word, _)| word).collect()
+        };
+        let mut words = ordered(self.changed);
+        for word in ordered(self.context) {
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+        for path in self.paths {
+            let pieces = std::iter::once(path.as_str()).chain(path.split('/'));
+            for piece in pieces.filter(|piece| piece.chars().count() >= 3) {
+                if !words.iter().any(|name| name == piece) {
+                    words.push(piece.to_string());
+                }
+            }
+        }
+        words
+    }
+}
+
+#[cfg(test)]
 fn count_lines_with(diff: &str, pattern: &crate::find::Pattern) -> Vec<(String, usize)> {
     let mut found: Vec<(String, usize)> = Vec::new();
+    let mut old = None;
+    let mut headers = false;
     for line in diff.lines() {
-        if let Some(paths) = line.strip_prefix("diff --git ") {
-            let path = paths.rsplit_once(" b/").map_or(paths, |(_, path)| path);
-            found.push((path.to_string(), 0));
-        } else if pattern.matches_raw(line)
+        if let Some(path) = diff_git_path(line) {
+            found.push((path, 0));
+            old = None;
+            headers = true;
+            continue;
+        }
+        if headers {
+            if let Some(found_old) = diff_marker_path(line, "--- ", "a/") {
+                old = found_old;
+                continue;
+            }
+            if let Some(found_new) = diff_marker_path(line, "+++ ", "b/") {
+                if let Some((path, _)) = found.last_mut()
+                    && let Some(actual) = found_new.or_else(|| old.take())
+                {
+                    *path = actual;
+                }
+                headers = false;
+                continue;
+            }
+            if line.starts_with("@@")
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+            {
+                headers = false;
+            } else {
+                continue;
+            }
+        }
+        if pattern.matches_raw(line)
             && let Some((_, count)) = found.last_mut()
         {
             *count += 1;
@@ -1229,5 +1767,327 @@ mod tests {
                 .unwrap()
                 .contains("[-old-]{+new+}")
         );
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("revu-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = git(dir, args).unwrap();
+        ensure_success(&output, "git").unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn commit_all(dir: &Path, message: &str) -> String {
+        run_git(dir, &["add", "."]);
+        run_git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+        run_git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn file_diff_and_renderers_keep_literal_paths() {
+        let dir = temp_dir("literal");
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        for name in [
+            "a.txt",
+            "[ab].txt",
+            "foo*.txt",
+            "foo1.txt",
+            ":(literal)z.txt",
+        ] {
+            fs::write(dir.join(name), "old value\n").unwrap();
+        }
+        let base = commit_all(&dir, "base");
+        for name in [
+            "a.txt",
+            "[ab].txt",
+            "foo*.txt",
+            "foo1.txt",
+            ":(literal)z.txt",
+        ] {
+            fs::write(dir.join(name), "new value\n").unwrap();
+        }
+        let head = commit_all(&dir, "head");
+
+        for name in ["[ab].txt", ":(literal)z.txt"] {
+            let diff = file_diff(&dir, &base, &head, &[name.to_string()]).unwrap();
+            assert!(diff.contains(&format!("b/{name}")), "{diff}");
+            assert!(!diff.contains("a.txt"), "{diff}");
+            let template = "git --literal-pathspecs -c core.quotepath=false diff --word-diff=plain {base}...{head} -- {paths}";
+            let values = [
+                ("base", shell_quote(&base)),
+                ("head", shell_quote(&head)),
+                ("paths", shell_quote(name)),
+            ];
+            let rendered = run_renderer(&dir, &fill_template(template, &values), 200).unwrap();
+            let rendered = String::from_utf8_lossy(&rendered);
+            assert!(rendered.contains(name), "{rendered}");
+            assert!(!rendered.contains("a.txt"), "{rendered}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_base_is_the_shared_commit_when_the_base_advances() {
+        let dir = temp_dir("merge-base");
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let shared = commit_all(&dir, "shared");
+        run_git(&dir, &["checkout", "-q", "-b", "feature"]);
+        fs::write(dir.join("a.txt"), "one\ntwo\nfeature\n").unwrap();
+        let head = commit_all(&dir, "feature");
+        run_git(&dir, &["checkout", "-q", "main"]);
+        fs::write(dir.join("a.txt"), "top\none\ntwo\nthree\n").unwrap();
+        let base_tip = commit_all(&dir, "main moves");
+        assert_eq!(merge_base(&dir, &base_tip, &head).unwrap(), shared);
+        assert_ne!(base_tip, shared);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_pr_does_not_move_tracking_refs_or_fetch_head() {
+        let scratch = temp_dir("fetch-refmap");
+        let remote = scratch.join("remote.git");
+        let seed = scratch.join("seed");
+        let work = scratch.join("work");
+        fs::create_dir_all(&remote).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+        run_git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&seed, &["init", "-q", "-b", "main"]);
+        fs::write(seed.join("a.txt"), "one\n").unwrap();
+        let old = commit_all(&seed, "one");
+        run_git(&seed, &["branch", "feature"]);
+        run_git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run_git(
+            &seed,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_git(&seed, &["push", "-q", "origin", "main", "feature"]);
+        run_git(&seed, &["push", "-q", "origin", "feature:refs/pull/7/head"]);
+        run_git(
+            &scratch,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        let origin_main = run_git(&work, &["rev-parse", "refs/remotes/origin/main"]);
+        assert_eq!(origin_main, old);
+
+        run_git(&seed, &["checkout", "-q", "feature"]);
+        fs::write(seed.join("a.txt"), "two\n").unwrap();
+        let head = commit_all(&seed, "two");
+        run_git(&seed, &["push", "-q", "origin", "feature"]);
+        run_git(&seed, &["push", "-q", "origin", "feature:refs/pull/7/head"]);
+        run_git(&seed, &["checkout", "-q", "main"]);
+        fs::write(seed.join("base.txt"), "base\n").unwrap();
+        let base_tip = commit_all(&seed, "base moves");
+        run_git(&seed, &["push", "-q", "origin", "main"]);
+
+        fetch_pr(&work, 7, "main", &base_tip, &head).unwrap();
+        assert_eq!(
+            run_git(&work, &["rev-parse", "refs/remotes/origin/main"]),
+            old,
+            "the user's tracking ref stays put"
+        );
+        assert_eq!(
+            run_git(&work, &["rev-parse", "refs/revu/pr/7/base"]),
+            base_tip
+        );
+        assert_eq!(run_git(&work, &["rev-parse", "refs/revu/pr/7/head"]), head);
+        assert!(
+            !work.join(".git/FETCH_HEAD").exists(),
+            "FETCH_HEAD is not written"
+        );
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn unusual_paths_keep_their_exact_identity() {
+        let dir = temp_dir("paths");
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        let paths = ["café.rs", "sp ace.rs", "we\"ird.rs", "new\nline.rs"];
+        for path in paths {
+            fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            fs::write(dir.join(path), "old line\n").unwrap();
+        }
+        fs::create_dir_all(dir.join("x b")).unwrap();
+        fs::write(dir.join("x b/y.rs"), "old line\n").unwrap();
+        let base = commit_all(&dir, "base");
+        for path in paths.iter().chain(["x b/y.rs"].iter()) {
+            fs::write(dir.join(path), "needle once\n").unwrap();
+        }
+        let head = commit_all(&dir, "head");
+
+        let found = files_with_text(&dir, &base, &head, "needle").unwrap();
+        let found_paths: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+        let expected = [
+            "café.rs",
+            "sp ace.rs",
+            "we\"ird.rs",
+            "new\nline.rs",
+            "x b/y.rs",
+        ];
+        for path in expected {
+            assert!(found_paths.contains(&path), "{found_paths:?}");
+        }
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for path in expected {
+            assert_eq!(show_file(&dir, &head, path).unwrap(), "needle once\n");
+        }
+        let hits = grep(&dir, &head, "needle").unwrap();
+        assert_eq!(hits.len(), expected.len(), "{hits:?}");
+        for path in expected {
+            assert!(hits.iter().any(|hit| hit.path == path), "{hits:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_diff_headers_parse_to_the_actual_path() {
+        let diff = "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n\
+                    --- \"a/caf\\303\\251.rs\"\n+++ \"b/caf\\303\\251.rs\"\n\
+                    @@ -1 +1 @@\n-old\n+new\n\
+                    diff --git a/x b/y.rs b/x b/y.rs\n\
+                    --- a/x b/y.rs\n+++ b/x b/y.rs\n+needle\n";
+        assert_eq!(file_names(diff), ["café.rs", "x b/y.rs", "x b", "y.rs"]);
+        assert_eq!(
+            count_lines_with(diff, &crate::find::Pattern::parse("needle")),
+            [("x b/y.rs".to_string(), 1)]
+        );
+        assert_eq!(unquote_git_path("\"a/tab\\tname.rs\""), "a/tab\tname.rs");
+    }
+
+    #[test]
+    fn renderer_rejects_partial_output_from_failed_processes() {
+        let dir = std::env::temp_dir();
+        for command in [
+            "printf partial; echo 'fatal: external diff died' >&2; exit 128",
+            "printf partial; echo 'fatal: bad revision' >&2",
+            "printf partial; (echo 'error: bad revision' >&2) | cat",
+            "printf partial; kill -SEGV $$",
+        ] {
+            let error = run_renderer(&dir, command, 200).unwrap_err().to_string();
+            assert!(
+                error.contains("bad revision")
+                    || error.contains("external diff")
+                    || error.contains("signal"),
+                "{command}: {error}"
+            );
+        }
+        assert_eq!(
+            run_renderer(&dir, "printf diff; exit 1", 200).unwrap(),
+            b"diff"
+        );
+        assert!(run_renderer(&dir, "true", 200).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn performance_workloads() {
+        use std::time::Instant;
+        for (label, count) in [("small", 10_usize), ("medium", 100), ("large", 1000)] {
+            let dir = temp_dir(&format!("bench-{label}"));
+            run_git(&dir, &["init", "-q", "-b", "main"]);
+            for index in 0..count {
+                let folder = dir.join(format!("dir{}", index % 10));
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(
+                    folder.join(format!("file{index}.txt")),
+                    format!("old line {index}\ncommon context\n"),
+                )
+                .unwrap();
+            }
+            let base = commit_all(&dir, "base");
+            for index in 0..count {
+                let folder = dir.join(format!("dir{}", index % 10));
+                fs::write(
+                    folder.join(format!("file{index}.txt")),
+                    format!("needle streaming change {index}\ncommon context\n"),
+                )
+                .unwrap();
+            }
+            let head = commit_all(&dir, "head");
+            let started = Instant::now();
+            let streamed = files_with_text(&dir, &base, &head, "needle").unwrap();
+            let files_stream_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let started = Instant::now();
+            let output = git(
+                &dir,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    &format!("{base}...{head}"),
+                ],
+            )
+            .unwrap();
+            let diff = String::from_utf8_lossy(&output.stdout);
+            let buffered = count_lines_with(&diff, &crate::find::Pattern::parse("needle"));
+            let files_buffered_ms = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(streamed, buffered);
+            let started = Instant::now();
+            let streamed_words = diff_words(&dir, &base, &head).unwrap();
+            let words_stream_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let started = Instant::now();
+            let output = git(
+                &dir,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    &format!("{base}...{head}"),
+                ],
+            )
+            .unwrap();
+            let diff = String::from_utf8_lossy(&output.stdout);
+            let old_words = {
+                let mut words = changed_words(&diff);
+                for name in file_names(&diff) {
+                    if !words.contains(&name) {
+                        words.push(name);
+                    }
+                }
+                words
+            };
+            let words_buffered_ms = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(streamed_words, old_words);
+            let started = Instant::now();
+            let first = "dir0/file0.txt".to_string();
+            let _ = file_diff(&dir, &base, &head, &[first]).unwrap();
+            let file_diff_ms = started.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{label}: files={count} find_stream={files_stream_ms:.2}ms find_buffered={files_buffered_ms:.2}ms words_stream={words_stream_ms:.2}ms words_buffered={words_buffered_ms:.2}ms file_diff={file_diff_ms:.2}ms"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

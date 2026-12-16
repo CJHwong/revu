@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::theme::{self, Theme};
@@ -73,16 +74,16 @@ refresh_minutes: 10
 # not on PATH, m skips that renderer and the app says how to install it.
 diff_renderers:
   - name: word
-    command: git diff --color=always --word-diff=color {base}...{head} -- {paths}
+    command: git --literal-pathspecs -c core.quotepath=false diff --color=always --word-diff=color {base}...{head} -- {paths}
     highlight: true
   - name: delta
     requires: delta
     install: brew install git-delta
-    command: git diff {base}...{head} -- {paths} | delta --paging=never --width={width} --syntax-theme={syntax_theme} --plus-style="syntax "{added_bg} --plus-emph-style="syntax "{added_bg} --plus-non-emph-style=syntax --minus-style="syntax "{removed_bg} --minus-emph-style="syntax "{removed_bg} --minus-non-emph-style=syntax
+    command: git --literal-pathspecs -c core.quotepath=false diff {base}...{head} -- {paths} | delta --paging=never --width={width} --syntax-theme={syntax_theme} --plus-style="syntax "{added_bg} --plus-emph-style="syntax "{added_bg} --plus-non-emph-style=syntax --minus-style="syntax "{removed_bg} --minus-emph-style="syntax "{removed_bg} --minus-non-emph-style=syntax
   - name: difftastic
     requires: difft
     install: brew install difftastic
-    command: GIT_EXTERNAL_DIFF="difft --color=always --width={width}" git diff --ext-diff {base}...{head} -- {paths}
+    command: GIT_EXTERNAL_DIFF="difft --color=always --width={width}" git --literal-pathspecs -c core.quotepath=false diff --ext-diff {base}...{head} -- {paths}
     highlight: true
 
 groups:
@@ -184,7 +185,7 @@ fn wait_for_the_editor() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Renderer {
     pub name: String,
     pub command: String,
@@ -261,6 +262,38 @@ pub fn quoted(text: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Writes a file through a temporary file in the same folder, so a failed write never
+/// truncates the valid file already there.
+pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file =
+            fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        if let Ok(metadata) = fs::metadata(path) {
+            let _ = file.set_permissions(metadata.permissions());
+        }
+        file.write_all(text.as_bytes())
+            .with_context(|| format!("write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+        if let Ok(dir) = fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub fn save_theme(path: &Path, name: &str) -> Result<()> {
     save_setting(path, "theme", name)
 }
@@ -304,7 +337,7 @@ fn write_setting(path: &Path, key: &str, value: Option<&str>) -> Result<()> {
     }
     let text = lines.join("\n") + "\n";
     parse(&text).context("the config would no longer parse")?;
-    fs::write(path, text).with_context(|| format!("write {}", path.display()))
+    write_atomic(path, &text)
 }
 
 /// The view toggles the app brings back on the next start. The app writes them to
@@ -392,7 +425,7 @@ pub fn save_prefs(path: &Path, prefs: &ViewPrefs) -> Result<()> {
         "# Written by revu when you change a view toggle.\n{}",
         serde_yaml::to_string(prefs)?
     );
-    fs::write(path, text).with_context(|| format!("write {}", path.display()))
+    write_atomic(path, &text)
 }
 
 fn default_theme() -> Theme {
@@ -449,8 +482,7 @@ pub fn load_or_init(path: &Path) -> Result<Config> {
             .parent()
             .context("config path has no parent directory")?;
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        fs::write(path, default_config_file())
-            .with_context(|| format!("write {}", path.display()))?;
+        write_atomic(path, &default_config_file())?;
     }
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     parse(&text).with_context(|| format!("parse {}", path.display()))
@@ -786,6 +818,26 @@ mod tests {
     fn updated_within_days_is_optional() {
         let config = parse("open_diff: x\ngroups: []\n").unwrap();
         assert_eq!(config.updated_within_days, None);
+    }
+
+    #[test]
+    fn atomic_writes_replace_files_and_leave_files_intact_on_failure() {
+        let dir = std::env::temp_dir().join(format!("revu-atomic-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        fs::write(&path, "theme: old\n").unwrap();
+        write_atomic(&path, "theme: new\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "theme: new\n");
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(write_atomic(&blocked, "x").is_err());
+        assert!(
+            blocked.is_dir(),
+            "a failed replace does not remove the target"
+        );
+        let missing = dir.join("missing").join("file");
+        assert!(write_atomic(&missing, "x").is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

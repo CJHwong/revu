@@ -9,6 +9,13 @@ use serde_json::Value;
 
 use crate::model::{self, PrSummary, ReviewState};
 
+/// A repo's open PRs for stack links, and whether GitHub returned every page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenLinks {
+    pub links: Vec<Link>,
+    pub complete: bool,
+}
+
 /// One open PR, with only what linking and the Stack card need.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
@@ -71,10 +78,13 @@ struct RawLink {
 pub fn parse_links_page(pull_requests: &Value) -> Result<(Vec<Link>, Option<String>)> {
     let raw: RawLinks =
         serde_json::from_value(pull_requests.clone()).context("parse the open PRs")?;
-    let next = raw
-        .page_info
-        .end_cursor
-        .filter(|_| raw.page_info.has_next_page);
+    let next = match (raw.page_info.has_next_page, raw.page_info.end_cursor) {
+        (false, _) => None,
+        (true, Some(cursor)) => Some(cursor),
+        (true, None) => {
+            anyhow::bail!("GitHub returned no cursor for the next page of open pull requests")
+        }
+    };
     let links = raw
         .nodes
         .into_iter()
@@ -569,6 +579,9 @@ mod tests {
         let last =
             serde_json::json!({"pageInfo": {"hasNextPage": false, "endCursor": "z"}, "nodes": []});
         assert_eq!(parse_links_page(&last).unwrap().1, None);
+        let missing =
+            serde_json::json!({"pageInfo": {"hasNextPage": true, "endCursor": null}, "nodes": []});
+        assert!(parse_links_page(&missing).is_err());
     }
 
     #[test]

@@ -148,10 +148,42 @@ fn plain_line(line: &Line) -> String {
 fn sections(plain: &[String]) -> Vec<(String, Vec<usize>)> {
     let git = plain.iter().any(|line| line.starts_with("diff --git "));
     let mut sections: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut old = None;
+    let mut headers = false;
     for (index, line) in plain.iter().enumerate() {
         if let Some(path) = section_path(line, git) {
             sections.push((path, Vec::new()));
-        } else if !is_header(line, git)
+            old = None;
+            headers = git;
+            continue;
+        }
+        if git && headers {
+            if let Some(found) = crate::repo::diff_marker_path(line, "--- ", "a/") {
+                old = found;
+                continue;
+            }
+            if let Some(found) = crate::repo::diff_marker_path(line, "+++ ", "b/") {
+                if let Some((path, _)) = sections.last_mut()
+                    && let Some(actual) = found.or_else(|| old.take())
+                {
+                    *path = actual;
+                }
+                headers = false;
+                continue;
+            }
+            if line.starts_with("@@")
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with(' ')
+            {
+                headers = false;
+            } else if is_header(line, true) {
+                continue;
+            } else {
+                headers = false;
+            }
+        }
+        if !is_header(line, git)
             && let Some((_, indexes)) = sections.last_mut()
         {
             indexes.push(index);
@@ -163,8 +195,7 @@ fn sections(plain: &[String]) -> Vec<(String, Vec<usize>)> {
 /// git's "diff --git a/x b/x", or difftastic's "x --- Bash" and "x --- 2/5 --- Bash".
 fn section_path(line: &str, git: bool) -> Option<String> {
     if git {
-        let paths = line.strip_prefix("diff --git ")?;
-        return paths.rsplit_once(" b/").map(|(_, path)| path.to_string());
+        return crate::repo::diff_git_path(line);
     }
     let (path, _) = line.split_once(" --- ")?;
     (!path.is_empty() && !path.starts_with(' ')).then(|| path.to_string())
@@ -268,6 +299,20 @@ mod tests {
         added: Color::Indexed(22),
         removed: Color::Indexed(52),
     };
+
+    #[test]
+    fn sections_use_the_exact_header_path_for_unusual_names() {
+        let git: Vec<String> = [
+            "diff --git a/x b/y.rs b/x b/y.rs",
+            "--- a/x b/y.rs",
+            "+++ b/x b/y.rs",
+            "@@ -1 +1 @@",
+            "+needle",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(sections(&git), [("x b/y.rs".to_string(), vec![4])]);
+    }
 
     #[test]
     fn sections_follow_files_and_skip_headers() {

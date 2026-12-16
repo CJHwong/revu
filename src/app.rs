@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::cache::{Commits, PrCache, Stamp};
 use crate::editor::{Editor, Outcome};
 use crate::file_tree::{self, FileRow};
-use crate::github::RepoLabel;
+use crate::github::{OrgDirectory, RepoLabel, ReviewerIds};
 use crate::line_cursor::LineCursor;
 use crate::line_diff::{DiffRow, RowKind};
 use crate::markdown::TextRow;
@@ -19,8 +19,9 @@ use crate::stack::{Link, RepoStack, StackIndex};
 
 use crate::config::{EditorConfig, GroupConfig, ViewPrefs};
 use crate::model::{
-    ChangedFile, Group, HunkLine, Lifecycle, MergeMethod, MergeRequest, PrActivity, PrDetail,
-    PrRef, PrSummary, Side, Verdict, ViewedState, parse_pr_ref,
+    ChangedFile, Group, HunkLine, Lifecycle, MergeMethod, MergeRequest, PendingReviewSnapshot,
+    PrActivity, PrDetail, PrHunks, PrRef, PrSummary, Reviewer, ReviewerKind, Revision, Side,
+    Verdict, ViewedState, parse_pr_ref,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +38,10 @@ pub enum Row {
 /// answered yet.
 #[derive(Debug, Clone)]
 pub enum LinksState {
-    Loaded(Vec<Link>),
+    Loaded {
+        links: Vec<Link>,
+        complete: bool,
+    },
     /// The error went to the footer; the stacks link from the inbox rows alone.
     Failed,
 }
@@ -127,6 +131,8 @@ pub enum Action {
         pr: PrRef,
         pull_request_id: String,
         head_oid: String,
+        /// The pending review the user confirmed when the box opened, if any.
+        pending: Option<PendingReviewSnapshot>,
         verdict: Verdict,
         body: String,
     },
@@ -162,19 +168,20 @@ pub enum Action {
         pr: PrRef,
         comment: String,
     },
-    /// Delete the pending review and its line comments. It is looked up fresh by the
-    /// PR's node id, as it may have changed outside revu.
+    /// Delete the exact pending review the user confirmed, with its line comments.
     DiscardReview {
         pr: PrRef,
-        pull_request_id: String,
+        review_id: String,
+        expected: Option<PendingReviewSnapshot>,
     },
-    /// Reply to a review thread. `pending`: you have a pending review, which the reply
-    /// joins.
+    /// Reply to a review thread. `pending_review`: the pending review the reply was
+    /// confirmed to join; None means post at once.
     ReplyToThread {
         pr: PrRef,
+        pull_request_id: String,
         thread: String,
         body: String,
-        pending: bool,
+        pending_review: Option<String>,
     },
     /// Resolve a review thread, or open it again.
     ResolveThread {
@@ -195,6 +202,24 @@ pub enum Action {
         add: Vec<String>,
         remove: Vec<String>,
     },
+    /// Apply the reviewer checklist ticks: replace the pending request set.
+    UpdateReviewers {
+        pr: PrRef,
+        pull_request_id: String,
+        requested: ReviewerIds,
+    },
+    /// Ask a reviewer who already reviewed to review again.
+    RerequestReview {
+        pr: PrRef,
+        pull_request_id: String,
+        ids: ReviewerIds,
+    },
+    /// Dismiss a submitted review with a message.
+    DismissReview {
+        pr: PrRef,
+        review_id: String,
+        message: String,
+    },
     CloneRepo {
         pr: PrRef,
         dir: PathBuf,
@@ -203,6 +228,7 @@ pub enum Action {
     SetViewed {
         pr: PrRef,
         pull_request_id: String,
+        head_oid: String,
         paths: Vec<String>,
         viewed: bool,
     },
@@ -268,6 +294,9 @@ pub struct FindHit {
 /// Lines a find keeps above the match, so the match does not sit on the pane's edge.
 const FIND_CONTEXT: usize = 3;
 
+/// Rendered diffs kept for fast return, bounding memory after many resizes.
+const MAX_RENDERED_DIFFS: usize = 32;
+
 /// One rendered diff: a target drawn by one renderer at one pane width.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DiffKey {
@@ -306,6 +335,7 @@ pub enum Click {
 pub struct DiffJob {
     pub pr: PrRef,
     pub key: DiffKey,
+    pub request: u64,
     pub dir: PathBuf,
     pub base: String,
     pub head: String,
@@ -313,9 +343,18 @@ pub struct DiffJob {
     pub paths: Vec<String>,
 }
 
+/// A file-list request, tied to the view load and the commits it must describe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesJob {
+    pub pr: PrRef,
+    pub load: u64,
+    pub revision: Revision,
+}
+
 /// What the main loop needs to find or fetch the PR's commits in a local clone.
 pub struct RepoJob {
     pub pr: PrRef,
+    pub request: u64,
     pub base_ref: String,
     pub base_oid: String,
     pub head_oid: String,
@@ -460,10 +499,6 @@ pub struct DetailView {
     /// Indexes into the visible files, not into `files`.
     pub file_state: ListState,
     pub hide_viewed: bool,
-    /// Files with a Viewed write on its way: GitHub's last confirmed state, and how
-    /// many writes are still out. A failed write restores the confirmed state once
-    /// it is the last one out.
-    viewed_sync: HashMap<String, ViewedSync>,
     /// Files changed lists folders as a tree, like GitHub, or flat paths.
     pub tree_view: bool,
     /// Tree folders the user folded, by path.
@@ -479,6 +514,10 @@ pub struct DetailView {
     /// The clone the lookup found, kept while the PR is fetched into it. The handoff
     /// offers its agents before `repo` is ready.
     pub clone_dir: Option<PathBuf>,
+    /// The active repository lookup or fetch, so an old result cannot mark this view ready.
+    repo_request: Option<u64>,
+    /// Consecutive revision-mismatch retries in this view, bounding automatic reloads.
+    revision_retries: u8,
     pub renderer: usize,
     pub diff_scroll: u16,
     /// Long diff lines wrap. Off, they run past the edge and `h`/`l` scroll sideways.
@@ -493,14 +532,20 @@ pub struct DetailView {
     pub clicks: Vec<ClickTarget>,
     /// The diff pane's width at the last draw; diffs render to fit it.
     pub diff_width: u16,
+    /// When the width last changed, so resize renders wait for it to settle.
+    pub width_changed_at: Option<std::time::Instant>,
     /// The diff pane's left column at the last draw. The mouse wheel scrolls the diff to
     /// the right of it and the list to the left.
     pub diff_left: u16,
     pub diffs: HashMap<DiffKey, DiffOutput>,
+    /// The request each pending diff result must carry; cleared when results are dropped.
+    diff_requests: HashMap<DiffKey, u64>,
     pub overlays: Vec<Overlay>,
     /// The lowercased text that `n` and `N` look for in the diff.
     pub find: Option<String>,
     pub find_hit: Option<FindHit>,
+    /// Cached match line indexes for one rendered diff and query.
+    find_match_cache: Option<(DiffKey, String, Vec<usize>)>,
     /// On Files changed, the files that hold the find text and how many lines in each,
     /// in the list's order; None while git looks.
     pub find_files: Option<Result<Vec<(String, usize)>, String>>,
@@ -597,22 +642,26 @@ impl DetailView {
             file_list_top: None,
             file_list_height: 0,
             hide_viewed: prefs.hide_viewed,
-            viewed_sync: HashMap::new(),
             repo: RepoState::Unknown,
             clone_dir: None,
+            repo_request: None,
+            revision_retries: 0,
             renderer,
             diff_scroll: 0,
             diff_wrap: prefs.diff_wrap,
             diff_shift: 0,
             diff_width: 0,
+            width_changed_at: None,
             diff_left: 0,
             diff_height: 0,
             body_width: 0,
             clicks: Vec::new(),
             diffs: HashMap::new(),
+            diff_requests: HashMap::new(),
             overlays: Vec::new(),
             find: None,
             find_hit: None,
+            find_match_cache: None,
             find_files: None,
             find_repo: None,
             find_repo_capped: false,
@@ -842,7 +891,7 @@ impl DetailView {
         }
         let changes = match line {
             Some(_) => None,
-            None => Some((detail.base_oid.clone(), detail.head_oid.clone())),
+            None => Some((repo.merge_base.clone(), detail.head_oid.clone())),
         };
         Ok(EditorTarget {
             dir: repo.dir.clone(),
@@ -864,9 +913,12 @@ impl DetailView {
         };
         let row = rows.get(mode.cursor)?;
         let detail = self.loaded()?;
+        let RepoState::Ready(repo) = &self.repo else {
+            return None;
+        };
         let (commit, path, line) = match (row.new, row.old) {
             (Some(line), _) => (&detail.head_oid, mode.path.clone(), line),
-            (None, Some(line)) => (&detail.base_oid, self.base_path(&mode.path), line),
+            (None, Some(line)) => (&repo.merge_base, self.base_path(&mode.path), line),
             (None, None) => return None,
         };
         let outline = self.outlines.get(&(commit.clone(), path))?.as_ref()?;
@@ -892,9 +944,12 @@ impl DetailView {
         let shown = starts.iter().filter(|start| **start <= top).count();
         let first = firsts.get(shown.saturating_sub(1))?;
         let detail = self.loaded()?;
+        let RepoState::Ready(repo) = &self.repo else {
+            return None;
+        };
         let (commit, path, line) = match *first {
             crate::line_diff::LineAt::New(line) => (&detail.head_oid, path.clone(), line),
-            crate::line_diff::LineAt::Old(line) => (&detail.base_oid, self.base_path(path), line),
+            crate::line_diff::LineAt::Old(line) => (&repo.merge_base, self.base_path(path), line),
         };
         let outline = self.outlines.get(&(commit.clone(), path))?.as_ref()?;
         outline.place(usize::try_from(line).ok()?)
@@ -914,7 +969,7 @@ impl DetailView {
         let detail = self.loaded().ok_or("the pull request is still loading")?;
         let (commit, path, line) = match (row.new, row.old) {
             (Some(line), _) => (&detail.head_oid, mode.path.clone(), line),
-            (None, Some(line)) => (&detail.base_oid, self.base_path(&mode.path), line),
+            (None, Some(line)) => (&repo.merge_base, self.base_path(&mode.path), line),
             (None, None) => return Err("move to a line of code".to_string()),
         };
         Ok(Action::LineNames {
@@ -932,7 +987,7 @@ impl DetailView {
         if name.is_empty() {
             return Err("type a name to look up".to_string());
         }
-        let (dir, head) = self.head_in_clone()?;
+        let (dir, head, _) = self.head_in_clone()?;
         let changed = self
             .loaded_files()
             .map(|files| files.iter().map(|file| file.path.clone()).collect())
@@ -1166,18 +1221,54 @@ impl DetailView {
         .unwrap_or_else(|| path.to_string())
     }
 
-    fn head_in_clone(&self) -> Result<(PathBuf, String), String> {
+    /// Whether this view's detail and clone describe the given base and head commits.
+    fn matches_revision(&self, base: &str, head: &str) -> bool {
+        let Some(detail) = self.loaded() else {
+            return false;
+        };
+        if detail.head_oid != head {
+            return false;
+        }
+        match &self.repo {
+            RepoState::Ready(repo) => repo.merge_base == base,
+            _ => detail.base_oid == base,
+        }
+    }
+
+    fn matches_head(&self, commit: &str) -> bool {
+        self.loaded()
+            .is_some_and(|detail| detail.head_oid == commit)
+    }
+
+    fn matches_commit(&self, commit: &str) -> bool {
+        let Some(detail) = self.loaded() else {
+            return false;
+        };
+        if detail.head_oid == commit {
+            return true;
+        }
+        match &self.repo {
+            RepoState::Ready(repo) => repo.merge_base == commit,
+            _ => detail.base_oid == commit,
+        }
+    }
+
+    fn head_in_clone(&self) -> Result<(PathBuf, String, String), String> {
         let RepoState::Ready(repo) = &self.repo else {
             return Err(
                 self.clone_not_ready("the local clone is not ready; open Files changed first")
             );
         };
         let detail = self.loaded().ok_or("the pull request is still loading")?;
-        Ok((repo.dir.clone(), detail.head_oid.clone()))
+        Ok((
+            repo.dir.clone(),
+            detail.head_oid.clone(),
+            repo.merge_base.clone(),
+        ))
     }
 
     fn open_file(&mut self, path: String, line: usize) -> Result<Action, String> {
-        let (dir, commit) = self.head_in_clone()?;
+        let (dir, commit, _) = self.head_in_clone()?;
         // Show a few lines of context above the marked line.
         let scroll = u16::try_from(line.saturating_sub(6)).unwrap_or(u16::MAX);
         self.overlays.push(Overlay::File {
@@ -1258,12 +1349,7 @@ impl DetailView {
         if self.tab != Tab::Files {
             return here.map(|()| None);
         }
-        let (dir, head) = self.head_in_clone()?;
-        let base = self
-            .loaded()
-            .ok_or("the pull request is still loading")?
-            .base_oid
-            .clone();
+        let (dir, head, base) = self.head_in_clone()?;
         Ok(Some(Action::FindFiles {
             pr: self.pr.clone(),
             dir,
@@ -1311,6 +1397,7 @@ impl DetailView {
     fn clear_find(&mut self) {
         self.find = None;
         self.find_hit = None;
+        self.find_match_cache = None;
         self.find_files = None;
         self.find_repo = None;
         self.find_repo_capped = false;
@@ -1323,8 +1410,7 @@ impl DetailView {
         if self.find_words_requested {
             return None;
         }
-        let (dir, head) = self.head_in_clone().ok()?;
-        let base = self.loaded()?.base_oid.clone();
+        let (dir, head, base) = self.head_in_clone().ok()?;
         self.find_words_requested = true;
         Some(Action::FindWords {
             pr: self.pr.clone(),
@@ -1497,19 +1583,26 @@ impl DetailView {
     }
 
     /// The lines of the diff on screen that hold the text, with the diff's key.
-    fn find_matches(&self, query: &str) -> Result<(DiffKey, Vec<usize>), String> {
+    fn find_matches(&mut self, query: &str) -> Result<(DiffKey, Vec<usize>), String> {
         let key = self.current_diff_key().ok_or("no diff here")?;
+        if let Some((cached_key, cached_query, matches)) = &self.find_match_cache
+            && *cached_key == key
+            && cached_query == query
+        {
+            return Ok((key, matches.clone()));
+        }
         let Some(DiffOutput::Done(Ok(text))) = self.diffs.get(&key) else {
             return Err("the diff is not ready".to_string());
         };
         let pattern = crate::find::Pattern::parse(query);
-        let matches = text
+        let matches: Vec<usize> = text
             .lines
             .iter()
             .enumerate()
             .filter(|(_, line)| pattern.matches_drawn(line))
             .map(|(index, _)| index)
             .collect();
+        self.find_match_cache = Some((key.clone(), query.to_string(), matches.clone()));
         Ok((key, matches))
     }
 
@@ -1553,7 +1646,7 @@ impl DetailView {
         let (Some(Ok(found)), Some(files)) = (&self.find_files, self.loaded_files()) else {
             return Vec::new();
         };
-        let holds = |index: &usize| found.iter().any(|(path, _)| *path == files[*index].path);
+        let wanted: HashSet<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
         file_tree::rows(
             files,
             &self.visible_files(),
@@ -1565,7 +1658,7 @@ impl DetailView {
             FileRow::File { index, .. } => Some(index),
             FileRow::Dir { .. } => None,
         })
-        .filter(holds)
+        .filter(|index| wanted.contains(files[*index].path.as_str()))
         .collect()
     }
 
@@ -1603,6 +1696,32 @@ impl DetailView {
         self.loaded()
             .map(|detail| &detail.summary)
             .or(self.summary.as_ref())
+    }
+
+    fn trim_diff_cache(&mut self, keep: &DiffKey) {
+        if self.diffs.len() < MAX_RENDERED_DIFFS {
+            return;
+        }
+        let done: Vec<DiffKey> = self
+            .diffs
+            .iter()
+            .filter(|(key, output)| *key != keep && matches!(output, DiffOutput::Done(_)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in done {
+            if self.diffs.len() < MAX_RENDERED_DIFFS {
+                break;
+            }
+            self.diffs.remove(&key);
+            self.diff_requests.remove(&key);
+        }
+        while self.diffs.len() >= MAX_RENDERED_DIFFS {
+            let Some(victim) = self.diffs.keys().find(|key| *key != keep).cloned() else {
+                break;
+            };
+            self.diffs.remove(&victim);
+            self.diff_requests.remove(&victim);
+        }
     }
 
     pub fn loaded_files(&self) -> Option<&Vec<ChangedFile>> {
@@ -1674,16 +1793,22 @@ impl DetailView {
     /// Marking a file viewed moves on to the next file, as GitHub's web view does.
     /// v on a file flips it; on a folder, marks every file under it viewed, or unmarks
     /// them all when every one is viewed already.
-    fn toggle_viewed(&mut self) -> Option<Action> {
+    fn toggle_viewed(&mut self, sync: &mut HashMap<(PrRef, String), ViewedSync>) -> Option<Action> {
         let row = self.file_rows().get(self.file_state.selected()?)?.clone();
         match row {
-            FileRow::File { index, .. } => self.toggle_file_viewed(index),
-            FileRow::Dir { path, .. } => self.toggle_folder_viewed(&path),
+            FileRow::File { index, .. } => self.toggle_file_viewed(index, sync),
+            FileRow::Dir { path, .. } => self.toggle_folder_viewed(&path, sync),
         }
     }
 
-    fn toggle_folder_viewed(&mut self, folder: &str) -> Option<Action> {
-        let pull_request_id = self.loaded()?.id.clone();
+    fn toggle_folder_viewed(
+        &mut self,
+        folder: &str,
+        sync: &mut HashMap<(PrRef, String), ViewedSync>,
+    ) -> Option<Action> {
+        let detail = self.loaded()?;
+        let (pull_request_id, head_oid) = (detail.id.clone(), detail.head_oid.clone());
+        let pr = self.pr.clone();
         let prefix = format!("{folder}/");
         let files = self.files.as_mut()?.as_mut().ok()?;
         let mut under: Vec<_> = files
@@ -1698,25 +1823,31 @@ impl DetailView {
         };
         let mut paths = Vec::new();
         for file in under.iter_mut().filter(|file| file.viewed != target) {
-            note_viewed_write(&mut self.viewed_sync, &file.path, file.viewed);
+            note_viewed_write(sync, &pr, &file.path, file.viewed);
             file.viewed = target;
             paths.push(file.path.clone());
         }
-        // A folder that hides its viewed files may vanish; the cursor stays in the list.
         self.clamp_file_selection();
-        (!paths.is_empty()).then(|| Action::SetViewed {
-            pr: self.pr.clone(),
+        (!paths.is_empty()).then_some(Action::SetViewed {
+            pr,
             pull_request_id,
+            head_oid,
             paths,
             viewed,
         })
     }
 
-    fn toggle_file_viewed(&mut self, index: usize) -> Option<Action> {
-        let pull_request_id = self.loaded()?.id.clone();
+    fn toggle_file_viewed(
+        &mut self,
+        index: usize,
+        sync: &mut HashMap<(PrRef, String), ViewedSync>,
+    ) -> Option<Action> {
+        let detail = self.loaded()?;
+        let (pull_request_id, head_oid) = (detail.id.clone(), detail.head_oid.clone());
+        let pr = self.pr.clone();
         let file = self.files.as_mut()?.as_mut().ok()?.get_mut(index)?;
         let viewed = file.viewed != ViewedState::Viewed;
-        note_viewed_write(&mut self.viewed_sync, &file.path, file.viewed);
+        note_viewed_write(sync, &pr, &file.path, file.viewed);
         file.viewed = if viewed {
             ViewedState::Viewed
         } else {
@@ -1728,44 +1859,12 @@ impl DetailView {
         }
         self.clamp_file_selection();
         Some(Action::SetViewed {
-            pr: self.pr.clone(),
+            pr,
             pull_request_id,
+            head_oid,
             paths: vec![path],
             viewed,
         })
-    }
-
-    /// A Viewed write came back. A failed one puts each file back to GitHub's last
-    /// confirmed state, unless a later write for it is still out.
-    fn settle_viewed(&mut self, paths: &[String], viewed: bool, saved: bool) {
-        let mut restore = Vec::new();
-        for path in paths {
-            let Some(sync) = self.viewed_sync.get_mut(path) else {
-                continue;
-            };
-            sync.pending = sync.pending.saturating_sub(1);
-            if saved {
-                sync.confirmed = match viewed {
-                    true => ViewedState::Viewed,
-                    false => ViewedState::Unviewed,
-                };
-            }
-            if sync.pending > 0 {
-                continue;
-            }
-            if !saved {
-                restore.push((path.clone(), sync.confirmed));
-            }
-            self.viewed_sync.remove(path);
-        }
-        let Some(Ok(files)) = self.files.as_mut() else {
-            return;
-        };
-        for (path, state) in restore {
-            if let Some(file) = files.iter_mut().find(|file| file.path == path) {
-                file.viewed = state;
-            }
-        }
     }
 
     /// The selected file's path, or the selected folder's with a trailing slash.
@@ -2117,7 +2216,8 @@ pub enum PromptKind {
     /// Asks before deleting your pending review and its line comments.
     ConfirmDiscard {
         pr: PrRef,
-        pull_request_id: String,
+        review_id: String,
+        expected: Option<PendingReviewSnapshot>,
     },
     /// Asks before switching the PR to draft (`draft`) or ready for review.
     ConfirmDraft {
@@ -2159,6 +2259,14 @@ impl Action {
                 "comment added to your pending review; R submits it",
             ),
             Action::SetLabels { .. } => ("saving labels to GitHub...", "labels saved"),
+            Action::UpdateReviewers { .. } => ("saving reviewers to GitHub...", "reviewers saved"),
+            Action::RerequestReview { .. } => (
+                "re-requesting a review on GitHub...",
+                "review requested again",
+            ),
+            Action::DismissReview { .. } => {
+                ("dismissing the review on GitHub...", "review dismissed")
+            }
             Action::Merge { request, .. } => match request {
                 MergeRequest::Now(_) => ("merging on GitHub...", "merged"),
                 MergeRequest::Auto(_) => (
@@ -2189,7 +2297,10 @@ impl Action {
                 "discarding your pending review...",
                 "pending review discarded",
             ),
-            Action::ReplyToThread { pending: true, .. } => (
+            Action::ReplyToThread {
+                pending_review: Some(_),
+                ..
+            } => (
                 "adding the reply to your pending review...",
                 "reply added to your pending review; R submits it",
             ),
@@ -2204,7 +2315,9 @@ impl Action {
         // comment that fails may be gone from GitHub already.
         let reload_on_error = matches!(
             self,
-            Action::SetLabels { .. }
+            Action::SubmitReview { .. }
+                | Action::ReplyToThread { .. }
+                | Action::SetLabels { .. }
                 | Action::DiscardReview { .. }
                 | Action::EditDraft { .. }
                 | Action::DeleteDraft { .. }
@@ -2213,11 +2326,52 @@ impl Action {
                     ..
                 }
         );
+        let keeps_composer = matches!(
+            self,
+            Action::UpdateReviewers { .. }
+                | Action::RerequestReview { .. }
+                | Action::DismissReview { .. }
+        );
         Some(SaveNote {
             doing,
             done,
             reload_on_error,
+            keeps_composer,
         })
+    }
+
+    /// The PR a GitHub write belongs to.
+    pub fn write_pr(&self) -> Option<&PrRef> {
+        match self {
+            Action::SubmitReview { pr, .. }
+            | Action::AddComment { pr, .. }
+            | Action::SetLabels { pr, .. }
+            | Action::UpdateReviewers { pr, .. }
+            | Action::RerequestReview { pr, .. }
+            | Action::DismissReview { pr, .. }
+            | Action::Merge { pr, .. }
+            | Action::SetDraft { pr, .. }
+            | Action::EditDraft { pr, .. }
+            | Action::DeleteDraft { pr, .. }
+            | Action::DiscardReview { pr, .. }
+            | Action::ReplyToThread { pr, .. }
+            | Action::ResolveThread { pr, .. } => Some(pr),
+            _ => None,
+        }
+    }
+
+    /// A write that came from the open text box or the reviewer menu over it.
+    fn is_composer_write(&self) -> bool {
+        matches!(
+            self,
+            Action::SubmitReview { .. }
+                | Action::AddComment { .. }
+                | Action::EditDraft { .. }
+                | Action::ReplyToThread { .. }
+                | Action::UpdateReviewers { .. }
+                | Action::RerequestReview { .. }
+                | Action::DismissReview { .. }
+        )
     }
 }
 
@@ -2228,6 +2382,17 @@ pub struct SaveNote {
     pub done: &'static str,
     /// A failure may still have changed GitHub, so the PR loads again to show it.
     pub reload_on_error: bool,
+    /// The open box stays when the write succeeds, as reviewer writes from the R box.
+    pub keeps_composer: bool,
+}
+
+/// A GitHub write in flight, so its completion updates only its own operation and box.
+#[derive(Debug)]
+struct PendingWrite {
+    pr: PrRef,
+    note: SaveNote,
+    composer: bool,
+    own_comments: u64,
 }
 
 /// A question that only y answers: what did not happen when it closes without one, and
@@ -2323,6 +2488,314 @@ impl LabelMenu {
     }
 }
 
+/// One row of the reviewer menu: a reviewer on the PR, or an organization member or team
+/// the PR does not request yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewerRow {
+    pub name: String,
+    /// GitHub's review state in lower case, or "requested" for a pending request.
+    pub state: String,
+    pub code_owner: bool,
+    pub team: Option<String>,
+    pub kind: ReviewerKind,
+    pub id: Option<String>,
+    pub review_id: Option<String>,
+    /// False for an organization candidate not on the PR yet.
+    pub on_pr: bool,
+}
+
+impl ReviewerRow {
+    fn from_reviewer(reviewer: &Reviewer) -> Self {
+        Self {
+            name: reviewer.name.clone(),
+            state: reviewer.state.clone(),
+            code_owner: reviewer.code_owner,
+            team: reviewer.team.clone(),
+            kind: reviewer.kind,
+            id: reviewer.id.clone(),
+            review_id: reviewer.review_id.clone(),
+            on_pr: true,
+        }
+    }
+
+    fn candidate(id: String, name: String, kind: ReviewerKind) -> Self {
+        Self {
+            name,
+            state: String::new(),
+            code_owner: false,
+            team: None,
+            kind,
+            id: Some(id),
+            review_id: None,
+            on_pr: false,
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.on_pr && self.state == "requested"
+    }
+
+    pub fn can_dismiss(&self) -> bool {
+        self.on_pr && self.state != "requested" && self.state != "dismissed"
+    }
+}
+
+/// The reviewer checklist over the review box: pending requests start ticked, and
+/// organization members and teams start unticked. Ticking a submitted reviewer asks
+/// them again.
+#[derive(Debug)]
+pub struct ReviewerMenu {
+    pub pr: PrRef,
+    pub pull_request_id: String,
+    pub rows: Vec<ReviewerRow>,
+    /// The pending requests when the menu opened.
+    pub current: HashSet<usize>,
+    /// The ticks Enter will apply.
+    pub chosen: HashSet<usize>,
+    /// Typed text; only reviewers holding it show.
+    pub filter: String,
+    pub filter_cursor: LineCursor,
+    /// The cursor, among the shown reviewers.
+    pub selected: usize,
+    /// The organization directory is still loading.
+    pub loading: bool,
+    /// Why the organization directory failed to load.
+    pub directory_error: Option<String>,
+    /// GitHub returned only some of the pending review requests.
+    pub incomplete: bool,
+    /// Esc was pressed once over ticks not applied yet; a second esc drops them.
+    pub cancel_asked: bool,
+    /// The dismissal message, when ctrl+d was pressed.
+    pub dismiss: Option<DismissInput>,
+    /// Why the last key did nothing.
+    pub note: Option<String>,
+}
+
+/// A dismissal message being typed in the reviewer menu.
+#[derive(Debug)]
+pub struct DismissInput {
+    pub review_id: String,
+    pub name: String,
+    pub message: String,
+    pub cursor: LineCursor,
+    pub error: Option<String>,
+}
+
+impl ReviewerMenu {
+    fn new(
+        pr: PrRef,
+        pull_request_id: String,
+        reviewers: &[Reviewer],
+        directory: Option<&Result<OrgDirectory, String>>,
+        incomplete: bool,
+    ) -> Self {
+        let rows: Vec<ReviewerRow> = reviewers.iter().map(ReviewerRow::from_reviewer).collect();
+        let current: HashSet<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.is_pending())
+            .map(|(index, _)| index)
+            .collect();
+        let mut menu = Self {
+            pr,
+            pull_request_id,
+            rows,
+            chosen: current.clone(),
+            current,
+            filter: String::new(),
+            filter_cursor: LineCursor::default(),
+            selected: 0,
+            loading: directory.is_none(),
+            directory_error: None,
+            incomplete,
+            cancel_asked: false,
+            dismiss: None,
+            note: incomplete.then(|| {
+                "GitHub returned only some pending review requests; press r before changing them"
+                    .to_string()
+            }),
+        };
+        if let Some(result) = directory {
+            menu.set_directory(result);
+        }
+        menu
+    }
+
+    fn set_directory(&mut self, result: &Result<OrgDirectory, String>) {
+        self.loading = false;
+        match result {
+            Ok(directory) => self.add_candidates(directory),
+            Err(error) => self.directory_error = Some(error.clone()),
+        }
+    }
+
+    fn add_candidates(&mut self, directory: &OrgDirectory) {
+        for member in &directory.members {
+            let taken = self
+                .rows
+                .iter()
+                .any(|row| row.name.eq_ignore_ascii_case(&member.login));
+            if !taken {
+                self.rows.push(ReviewerRow::candidate(
+                    member.id.clone(),
+                    member.login.clone(),
+                    ReviewerKind::User,
+                ));
+            }
+        }
+        for team in &directory.teams {
+            let taken = self
+                .rows
+                .iter()
+                .any(|row| row.name.eq_ignore_ascii_case(&team.name));
+            if !taken {
+                self.rows.push(ReviewerRow::candidate(
+                    team.id.clone(),
+                    team.name.clone(),
+                    ReviewerKind::Team,
+                ));
+            }
+        }
+    }
+
+    /// The reviewers holding the filter, ignoring case, with their row index.
+    pub fn shown(&self) -> Vec<(usize, &ReviewerRow)> {
+        let filter = self.filter.to_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.name.to_lowercase().contains(&filter))
+            .collect()
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let filter = self.filter.to_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.name.to_lowercase().contains(&filter))
+            .nth(self.selected)
+            .map(|(index, _)| index)
+    }
+
+    fn no_selection(&self) -> String {
+        match self.filter.is_empty() {
+            true => "no reviewer to pick".to_string(),
+            false => "no reviewer holds that text".to_string(),
+        }
+    }
+
+    fn toggle(&mut self) {
+        let Some(index) = self.selected_index() else {
+            return;
+        };
+        let row = &self.rows[index];
+        if row.on_pr && !row.is_pending() {
+            self.note = Some("space ticks pending requests and candidates only".to_string());
+            return;
+        }
+        if !self.chosen.remove(&index) {
+            self.chosen.insert(index);
+        }
+    }
+
+    /// Some tick differs from the request state GitHub has.
+    pub fn changed(&self) -> bool {
+        self.chosen != self.current
+    }
+
+    /// The pending set Enter sends, or none without a change. The pending set keeps the
+    /// ticked pending requests and adds the ticked candidates.
+    fn apply_action(&mut self) -> Result<Option<Action>, String> {
+        if !self.changed() {
+            return Ok(None);
+        }
+        if self.incomplete {
+            return Err(
+                "only some pending review requests loaded; press r before changing them"
+                    .to_string(),
+            );
+        }
+        let mut requested = ReviewerIds::default();
+        let mut request_needed = false;
+        for (index, row) in self.rows.iter().enumerate() {
+            let ticked = self.chosen.contains(&index);
+            if row.is_pending() {
+                if !ticked {
+                    request_needed = true;
+                } else {
+                    push_reviewer_ids(&mut requested, row)?;
+                }
+            } else if !row.on_pr && ticked {
+                push_reviewer_ids(&mut requested, row)?;
+                request_needed = true;
+            }
+        }
+        if !request_needed {
+            return Ok(None);
+        }
+        Ok(Some(Action::UpdateReviewers {
+            pr: self.pr.clone(),
+            pull_request_id: self.pull_request_id.clone(),
+            requested,
+        }))
+    }
+
+    fn open_rerequest(&mut self) -> Result<Action, String> {
+        if self.changed() {
+            return Err("enter applies the reviewer ticks first".to_string());
+        }
+        let index = self.selected_index().ok_or_else(|| self.no_selection())?;
+        let row = &self.rows[index];
+        if !row.on_pr || row.is_pending() {
+            return Err("only a submitted reviewer can be re-requested".to_string());
+        }
+        let mut ids = ReviewerIds::default();
+        push_reviewer_ids(&mut ids, row)?;
+        Ok(Action::RerequestReview {
+            pr: self.pr.clone(),
+            pull_request_id: self.pull_request_id.clone(),
+            ids,
+        })
+    }
+
+    fn open_dismiss(&mut self) -> Result<(), String> {
+        if self.changed() {
+            return Err("enter applies the reviewer ticks first".to_string());
+        }
+        let index = self.selected_index().ok_or_else(|| self.no_selection())?;
+        let row = &self.rows[index];
+        if !row.can_dismiss() {
+            let note = match (row.on_pr, row.state.as_str()) {
+                (false, _) => "this reviewer has no review to dismiss",
+                (true, "dismissed") => "this review is already dismissed",
+                _ => "this reviewer has no submitted review to dismiss",
+            };
+            return Err(note.to_string());
+        }
+        let review_id = row
+            .review_id
+            .clone()
+            .ok_or_else(|| "this reviewer has no submitted review to dismiss".to_string())?;
+        self.dismiss = Some(DismissInput {
+            review_id,
+            name: row.name.clone(),
+            message: String::new(),
+            cursor: LineCursor::default(),
+            error: None,
+        });
+        Ok(())
+    }
+}
+
+fn push_reviewer_ids(ids: &mut ReviewerIds, row: &ReviewerRow) -> Result<(), String> {
+    let id = row.id.as_deref().ok_or_else(|| {
+        "GitHub did not give this reviewer an id; press r and try again".to_string()
+    })?;
+    ids.push(row.kind, id);
+    Ok(())
+}
+
 /// The next renderer whose command is installed, or the next one when none is known to
 /// be.
 fn next_renderer(current: usize, count: usize, missing: &HashSet<usize>) -> usize {
@@ -2344,11 +2817,18 @@ fn comment_only_reason(detail: &PrDetail) -> Option<&'static str> {
 }
 
 /// Counts a Viewed write for the file; the first one out keeps the state GitHub had.
-fn note_viewed_write(sync: &mut HashMap<String, ViewedSync>, path: &str, before: ViewedState) {
-    let entry = sync.entry(path.to_string()).or_insert(ViewedSync {
-        confirmed: before,
-        pending: 0,
-    });
+fn note_viewed_write(
+    sync: &mut HashMap<(PrRef, String), ViewedSync>,
+    pr: &PrRef,
+    path: &str,
+    before: ViewedState,
+) {
+    let entry = sync
+        .entry((pr.clone(), path.to_string()))
+        .or_insert(ViewedSync {
+            confirmed: before,
+            pending: 0,
+        });
     entry.pending += 1;
 }
 
@@ -2752,17 +3232,33 @@ pub struct Composer {
     /// covers what you saw, not commits pushed since.
     pub head_oid: String,
     pub pending_review: Option<String>,
+    pending_state: Option<PendingReviewSnapshot>,
     pub kind: ComposeKind,
     pub editor: Editor,
     pub error: Option<String>,
     /// ctrl+s was pressed; y sends.
     pub confirming: bool,
-    /// The request is on its way; keys wait for it.
-    pub sending: bool,
+    /// The write ID this box is waiting on; keys wait for it.
+    pub sending: Option<u64>,
     /// esc was pressed on text; a second esc throws it away.
     pub cancel_asked: bool,
     /// The diff's words, which Tab completes the word at the cursor to. Handoff only.
     pub words: Vec<String>,
+    /// The logins of the repository owner's organization, which Tab completes an
+    /// `@` mention to. Comment boxes only.
+    pub members: Vec<String>,
+    /// The organization directory is still loading.
+    pub mention_loading: bool,
+    /// Why organization mentions are unavailable.
+    pub mention_error: Option<String>,
+}
+
+/// What Tab completes at the cursor: how many bytes of typed text it replaces, the
+/// whole text that goes there, and its rest after the typed part, drawn dim.
+struct Completion {
+    typed_len: usize,
+    word: String,
+    rest: String,
 }
 
 impl Composer {
@@ -2772,13 +3268,25 @@ impl Composer {
             pull_request_id: detail.id.clone(),
             head_oid: detail.head_oid.clone(),
             pending_review: activity.pending_review.clone(),
+            pending_state: activity.pending_review_state.clone().or_else(|| {
+                activity
+                    .pending_review
+                    .as_ref()
+                    .map(|id| PendingReviewSnapshot {
+                        id: id.clone(),
+                        ..Default::default()
+                    })
+            }),
             kind,
             editor: Editor::default(),
             error: None,
             confirming: false,
-            sending: false,
+            sending: None,
             cancel_asked: false,
             words: Vec::new(),
+            members: Vec::new(),
+            mention_loading: false,
+            mention_error: None,
         }
     }
 
@@ -2790,43 +3298,78 @@ impl Composer {
             pull_request_id: detail.id.clone(),
             head_oid: detail.head_oid.clone(),
             pending_review: None,
+            pending_state: None,
             kind: ComposeKind::Handoff(context),
             editor: Editor::default(),
             error: None,
             confirming: false,
-            sending: false,
+            sending: None,
             cancel_asked: false,
             words: Vec::new(),
+            members: Vec::new(),
+            mention_loading: false,
+            mention_error: None,
         }
     }
 
-    /// The rest of the word that ends at the cursor, from the diff's words. None when
-    /// the cursor is inside a word or after a space, or the box is not a handoff.
+    /// Takes the pending review state from a fresh activity load, keeping the typed text.
+    fn refresh_pending(&mut self, activity: &PrActivity) {
+        self.pending_review = activity.pending_review.clone();
+        self.pending_state = activity.pending_review_state.clone().or_else(|| {
+            activity
+                .pending_review
+                .as_ref()
+                .map(|id| PendingReviewSnapshot {
+                    id: id.clone(),
+                    ..Default::default()
+                })
+        });
+        if let ComposeKind::Review { drafts, .. } = &mut self.kind {
+            *drafts = activity.drafts.len();
+        }
+    }
+
+    /// Whether the cursor is at the end of an `@` mention prefix.
+    pub fn at_mention(&self) -> bool {
+        if self.editor.anchor.is_some() || matches!(self.kind, ComposeKind::Handoff(_)) {
+            return false;
+        }
+        let (before, after) = self.editor.text.split_at(self.editor.cursor);
+        mention_prefix(before, after).is_some()
+    }
+
+    /// The rest of what Tab completes at the cursor: a word from the diff's words in a
+    /// handoff, or an organization login after `@` in a comment. None with a selection,
+    /// inside a word or mention, or after a space in a handoff.
     pub fn suggestion(&self) -> Option<String> {
-        if !matches!(self.kind, ComposeKind::Handoff(_)) || self.editor.anchor.is_some() {
+        self.completion().map(|completion| completion.rest)
+    }
+
+    fn completion(&self) -> Option<Completion> {
+        if self.editor.anchor.is_some() {
             return None;
         }
         let (before, after) = self.editor.text.split_at(self.editor.cursor);
-        if after.starts_with(|next: char| !next.is_whitespace()) {
-            return None;
+        match &self.kind {
+            ComposeKind::Handoff(_) => {
+                if after.starts_with(|next: char| !next.is_whitespace()) {
+                    return None;
+                }
+                let typed = before.rsplit(char::is_whitespace).next().unwrap_or("");
+                completion_from(&self.words, typed)
+            }
+            _ => completion_from(&self.members, mention_prefix(before, after)?),
         }
-        let typed = before.rsplit(char::is_whitespace).next().unwrap_or("");
-        complete(&self.words, typed)
     }
 
-    /// Tab: replaces the typed start with the whole word, spelled as in the diff.
+    /// Tab: replaces the typed start with the whole word, spelled as in the diff or in
+    /// the organization.
     fn accept_suggestion(&mut self) -> bool {
-        if self.suggestion().is_none() {
-            return false;
-        }
-        let before = &self.editor.text[..self.editor.cursor];
-        let typed = before.rsplit(char::is_whitespace).next().unwrap_or("");
-        let Some((word, _)) = matching_word(&self.words, typed) else {
+        let Some(completion) = self.completion() else {
             return false;
         };
-        let word = word.to_string();
-        self.editor.anchor = Some(self.editor.cursor - typed.len());
-        self.editor.insert(&word);
+        self.editor.anchor = Some(self.editor.cursor - completion.typed_len);
+        self.editor.insert(&completion.word);
         true
     }
 
@@ -2921,6 +3464,7 @@ impl Composer {
                 pr,
                 pull_request_id,
                 head_oid,
+                pending: self.pending_state.clone(),
                 verdict: *verdict,
                 body,
             },
@@ -2933,9 +3477,10 @@ impl Composer {
             },
             ComposeKind::Reply { thread, .. } => Action::ReplyToThread {
                 pr,
+                pull_request_id,
                 thread: thread.clone(),
                 body,
-                pending: pending_review.is_some(),
+                pending_review: pending_review.clone(),
             },
             ComposeKind::EditDraft { comment, .. } => Action::EditDraft {
                 pr,
@@ -3080,6 +3625,51 @@ fn complete(words: &[String], typed: &str) -> Option<String> {
     matching_word(words, typed).map(|(_, rest)| rest.to_string())
 }
 
+/// The login typed after an `@` that ends at the cursor, or None outside a mention,
+/// inside one, or after a word character as in an email address.
+fn mention_prefix<'a>(before: &'a str, after: &str) -> Option<&'a str> {
+    if after.starts_with(mention_char) {
+        return None;
+    }
+    let start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| mention_char(*character))
+        .last()
+        .map_or(before.len(), |(index, _)| index);
+    let mut before_at = before[..start].chars();
+    if before_at.next_back()? != '@' {
+        return None;
+    }
+    if before_at
+        .next_back()
+        .is_some_and(|character| character.is_alphanumeric() || character == '_')
+    {
+        return None;
+    }
+    Some(&before[start..])
+}
+
+/// A character a GitHub login can hold, after the `@`.
+fn mention_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '-'
+}
+
+/// The completion of `typed` from `words`, as the whole word and its rest.
+fn completion_from(words: &[String], typed: &str) -> Option<Completion> {
+    let (word, rest) = matching_word(words, typed)?;
+    Some(Completion {
+        typed_len: typed.len(),
+        word: word.to_string(),
+        rest: rest.to_string(),
+    })
+}
+
+/// The owner in `owner/name`.
+fn repo_owner(repo: &str) -> &str {
+    repo.split_once('/').map_or(repo, |(owner, _)| owner)
+}
+
 /// The first word longer than `typed` that starts with it, ignoring case, and the part
 /// of it after the typed text. The split is found on the word itself, as lowercasing
 /// can change how many characters a letter takes.
@@ -3134,6 +3724,8 @@ pub struct App {
     pub composer: Option<Composer>,
     /// The label checklist, while it is open.
     pub label_menu: Option<LabelMenu>,
+    /// The reviewer menu over the review box, while it is open.
+    pub reviewer_menu: Option<ReviewerMenu>,
     /// The merge menu, while it is open.
     pub merge_menu: Option<MergeMenu>,
     /// o's choice of GitHub or the editor, while it is open.
@@ -3142,6 +3734,8 @@ pub struct App {
     pub queued: Option<Action>,
     /// The number of the latest detail load, across every PR opened.
     next_load: u64,
+    /// Request IDs for diff and repository jobs.
+    next_request: u64,
     /// The clone lookup's answer, for the main loop to act on.
     pub clone_lookup: Option<(RepoJob, Result<crate::repo::CloneLookup, String>)>,
     /// Renderers whose command is not installed; m skips them.
@@ -3163,10 +3757,19 @@ pub struct App {
     group_errors: Vec<Option<String>>,
     /// A write to GitHub is running; the footer says what it saves.
     pub saving: Option<SaveNote>,
+    /// Viewed writes queued or in flight, including ones from other screens.
+    pending_viewed: u32,
+    /// Viewed state per PR and path, kept across navigation so late results settle
+    /// the right view or cache.
+    viewed_sync: HashMap<(PrRef, String), ViewedSync>,
+    /// Writes in flight, by operation ID.
+    writes: HashMap<u64, PendingWrite>,
+    next_write: u64,
+    last_saved_write: u64,
     /// The last write succeeded; the footer says so until the next key.
     pub saved: Option<String>,
-    /// A write succeeded, so this PR loads again to show it.
-    pub reload_after_write: Option<PrRef>,
+    /// PRs whose writes succeeded, so they load again to show the change.
+    pub reload_after_write: Vec<PrRef>,
     /// The settings panel's selected row, while it is open.
     pub settings_menu: Option<usize>,
     /// The config values the settings panel shows.
@@ -3179,6 +3782,8 @@ pub struct App {
     inbox_generation: u64,
     /// Names of the configured diff renderers, in order; `m` cycles through them.
     pub renderer_names: Vec<String>,
+    /// The renderer configurations the cached diffs were rendered with.
+    renderers: Vec<crate::config::Renderer>,
     /// The editor o offers, for the menu to name it.
     pub editor_name: String,
     /// The config's editor key, for the settings panel.
@@ -3187,6 +3792,8 @@ pub struct App {
     pub editor_menu: Option<EditorMenu>,
     /// The agents a handoff can go to, while the list is open.
     pub agent_menu: Option<AgentMenu>,
+    /// The agent lookup in flight, so a late or cancelled lookup cannot open a menu.
+    agent_request: Option<u64>,
     /// The view toggles a newly opened PR starts with; they follow the open PR.
     pub prefs: ViewPrefs,
     /// The image gallery, while it is open.
@@ -3195,9 +3802,9 @@ pub struct App {
     pub picker: Option<ratatui_image::picker::Picker>,
     /// Each PR's head and comment count when you last left it.
     pub seen: crate::seen::Seen,
-    /// PRs you wrote to, whose next inbox row counts as seen: you may leave before the
-    /// reload that shows your own comment.
-    wrote: HashSet<PrRef>,
+    /// PRs you wrote to, with the comments the write itself added: the next inbox row
+    /// counts as seen only when it shows no other change.
+    wrote: HashMap<PrRef, u64>,
     /// The inbox shows only PRs whose repo, number, author or title contains this, ignoring case.
     pub inbox_filter: String,
     /// The repos cloned in the workspace folders, `owner/name`; the filter completes them.
@@ -3208,6 +3815,11 @@ pub struct App {
     pub previews: Previews,
     /// Every PR's fetched detail, activity and files, shared by every view.
     pub cache: PrCache,
+    /// The members and teams of each repository owner's organization, by owner login.
+    /// Loaded once per organization for mention completion and the reviewer menu.
+    org_directories: HashMap<String, Result<OrgDirectory, String>>,
+    /// The organizations whose directory is being fetched.
+    org_directories_requested: HashSet<String>,
 }
 
 /// How long the selection must rest on a row before the preview fetches it, so holding
@@ -3297,10 +3909,12 @@ impl App {
             theme_menu: None,
             composer: None,
             label_menu: None,
+            reviewer_menu: None,
             merge_menu: None,
             open_menu: None,
             queued: None,
             next_load: 0,
+            next_request: 0,
             clone_lookup: None,
             missing_renderers: HashSet::new(),
             handoff_request_optional: false,
@@ -3311,8 +3925,13 @@ impl App {
             gh_checked_at: None,
             group_errors: Vec::new(),
             saving: None,
+            pending_viewed: 0,
+            viewed_sync: HashMap::new(),
+            writes: HashMap::new(),
+            next_write: 0,
+            last_saved_write: 0,
             saved: None,
-            reload_after_write: None,
+            reload_after_write: Vec::new(),
             settings_menu: None,
             workspace_dirs: Vec::new(),
             updated_within_days: None,
@@ -3320,6 +3939,7 @@ impl App {
             group_loading: Vec::new(),
             inbox_generation: 0,
             renderer_names: Vec::new(),
+            renderers: Vec::new(),
             editor_name: crate::editor_command::editor_name(
                 None,
                 &crate::editor_command::shell_editor(),
@@ -3327,11 +3947,12 @@ impl App {
             editor_config: None,
             editor_menu: None,
             agent_menu: None,
+            agent_request: None,
             prefs: ViewPrefs::default(),
             gallery: None,
             picker: None,
             seen: crate::seen::Seen::default(),
-            wrote: HashSet::new(),
+            wrote: HashMap::new(),
             open_links: HashMap::new(),
             links_asked: HashMap::new(),
             manual_generation: 0,
@@ -3344,6 +3965,8 @@ impl App {
             preview_shown: false,
             previews: Previews::default(),
             cache: PrCache::default(),
+            org_directories: HashMap::new(),
+            org_directories_requested: HashSet::new(),
         }
     }
 
@@ -3391,17 +4014,22 @@ impl App {
     }
 
     /// The open PR, when its Files tab shows and its file list was never requested.
-    pub fn take_files_request(&mut self) -> Option<PrRef> {
-        let view = self.open_view()?;
-        if view.tab != Tab::Files || view.files_requested {
-            return None;
-        }
-        view.files_requested = true;
-        let pr = view.pr.clone();
-        let commits = view.loaded().map(Commits::of);
-        let kept = commits.and_then(|commits| self.cache.files(&pr, &commits));
-        let Some(files) = kept else {
-            return Some(pr);
+    pub fn take_files_request(&mut self) -> Option<FilesJob> {
+        let (pr, load, revision) = {
+            let view = self.open_view()?;
+            if view.tab != Tab::Files || view.files_requested {
+                return None;
+            }
+            let revision = view.loaded()?.revision();
+            view.files_requested = true;
+            (view.pr.clone(), view.load, revision)
+        };
+        let commits = Commits {
+            base: revision.base_oid.clone(),
+            head: revision.head_oid.clone(),
+        };
+        let Some(files) = self.cache.files(&pr, &commits) else {
+            return Some(FilesJob { pr, load, revision });
         };
         self.set_files(&pr, Ok(files));
         None
@@ -3415,37 +4043,76 @@ impl App {
         // A handoff needs the clone to offer the agents that run in it, and it may
         // never visit the tabs that ask for a diff.
         let wanted = self.handoff_clone_requested;
-        let view = self.open_view()?;
-        if view.repo != RepoState::Unknown {
-            return None;
-        }
-        if !matches!(view.tab, Tab::Files | Tab::Commits) && !wanted {
-            return None;
-        }
-        let detail = view.loaded()?;
-        let job = RepoJob {
-            pr: view.pr.clone(),
-            base_ref: detail.base.clone(),
-            base_oid: detail.base_oid.clone(),
-            head_oid: detail.head_oid.clone(),
+        let (pr, base_ref, base_oid, head_oid) = {
+            let view = self.open_view()?;
+            if view.repo != RepoState::Unknown {
+                return None;
+            }
+            if !matches!(view.tab, Tab::Files | Tab::Commits) && !wanted {
+                return None;
+            }
+            let detail = view.loaded()?;
+            (
+                view.pr.clone(),
+                detail.base.clone(),
+                detail.base_oid.clone(),
+                detail.head_oid.clone(),
+            )
         };
-        view.repo = RepoState::Busy("looking for a local clone".to_string());
-        Some(job)
+        self.next_request += 1;
+        let request = self.next_request;
+        if let Some(view) = self.open_view() {
+            view.repo_request = Some(request);
+            view.repo = RepoState::Busy("looking for a local clone".to_string());
+        }
+        Some(RepoJob {
+            pr,
+            request,
+            base_ref,
+            base_oid,
+            head_oid,
+        })
     }
 
     /// The diff the pane shows, when it is neither rendered nor being rendered.
     pub fn take_diff_request(&mut self) -> Option<DiffJob> {
+        let key = {
+            let view = self.open_view()?;
+            let RepoState::Ready(_) = &view.repo else {
+                return None;
+            };
+            if view
+                .width_changed_at
+                .is_some_and(|changed| changed.elapsed() < std::time::Duration::from_millis(80))
+            {
+                return None;
+            }
+            view.width_changed_at = None;
+            let key = view.current_diff_key()?;
+            if view.diffs.contains_key(&key) {
+                return None;
+            }
+            key
+        };
+        self.next_request += 1;
+        let request = self.next_request;
         let view = self.open_view()?;
         let RepoState::Ready(repo) = &view.repo else {
             return None;
         };
-        let key = view.current_diff_key()?;
-        if view.diffs.contains_key(&key) {
-            return None;
-        }
-        let job = diff_job(&view.pr, repo, view.loaded()?, key.clone());
-        view.diffs.insert(key, DiffOutput::Pending);
+        let mut job = diff_job(&view.pr, repo, view.loaded()?, key.clone());
+        job.request = request;
+        view.trim_diff_cache(&key);
+        view.diffs.insert(key.clone(), DiffOutput::Pending);
+        view.diff_requests.insert(key, request);
         Some(job)
+    }
+
+    pub fn accepts_repo_job(&self, job: &RepoJob) -> bool {
+        let Screen::Detail(view) = &self.screen else {
+            return false;
+        };
+        view.pr == job.pr && view.repo_request == Some(job.request)
     }
 
     pub fn set_repo(&mut self, pr: &PrRef, result: Result<LocalRepo, String>) {
@@ -3454,6 +4121,16 @@ impl App {
                 Ok(repo) => RepoState::Ready(repo),
                 Err(error) => RepoState::Failed(error),
             };
+            view.repo_request = None;
+        }
+    }
+
+    pub fn set_repo_result(&mut self, pr: &PrRef, request: u64, result: Result<LocalRepo, String>) {
+        let accepted = self
+            .view_for(pr)
+            .is_some_and(|view| view.repo_request == Some(request));
+        if accepted {
+            self.set_repo(pr, result);
         }
     }
 
@@ -3491,7 +4168,29 @@ impl App {
         let Some(view) = self.view_for(pr) else {
             return;
         };
+        view.trim_diff_cache(&key);
+        view.find_match_cache = None;
         view.diffs.insert(key, DiffOutput::Done(result));
+    }
+
+    /// Applies a rendered diff only when its request is still the current one.
+    pub fn set_diff_result(
+        &mut self,
+        pr: &PrRef,
+        key: DiffKey,
+        request: u64,
+        result: Result<Text<'static>, String>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.diff_requests.get(&key) == Some(&request));
+        if !current {
+            return;
+        }
+        if let Some(view) = self.view_for(pr) {
+            view.diff_requests.remove(&key);
+        }
+        self.set_diff(pr, key, result);
     }
 
     /// Fills the search results that are still waiting for this query.
@@ -3507,6 +4206,94 @@ impl App {
         };
         if view.find.as_deref() == Some(query) {
             view.find_files = Some(result);
+        }
+    }
+
+    pub fn set_loaded_find_files(
+        &mut self,
+        pr: &PrRef,
+        base: &str,
+        head: &str,
+        query: &str,
+        result: Result<Vec<(String, usize)>, String>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_revision(base, head));
+        if current {
+            self.set_find_files(pr, query, result);
+        }
+    }
+
+    /// Opens a comment box, with the organization members already loaded for its
+    /// mentions.
+    fn set_composer(&mut self, mut composer: Composer) {
+        if !matches!(composer.kind, ComposeKind::Handoff(_)) {
+            let owner = repo_owner(&composer.pr.repo);
+            match self.org_directories.get(owner) {
+                Some(Ok(directory)) => composer.members = directory.logins(),
+                Some(Err(error)) => composer.mention_error = Some(error.clone()),
+                None => composer.mention_loading = true,
+            }
+        }
+        self.composer = Some(composer);
+    }
+
+    /// The PR whose owner organization a comment box needs a directory for, once per
+    /// organization.
+    pub fn take_org_directory_request(&mut self) -> Option<PrRef> {
+        let composer = self.composer.as_ref()?;
+        if matches!(composer.kind, ComposeKind::Handoff(_)) {
+            return None;
+        }
+        let owner = repo_owner(&composer.pr.repo).to_string();
+        if self.org_directories.contains_key(&owner) {
+            return None;
+        }
+        self.org_directories_requested
+            .insert(owner)
+            .then(|| composer.pr.clone())
+    }
+
+    /// Keeps an organization's directory for later comment boxes and the reviewer menu,
+    /// and fills the open ones when they belong to that organization.
+    pub fn set_org_directory(&mut self, pr: &PrRef, result: Result<OrgDirectory, String>) {
+        let owner = repo_owner(&pr.repo).to_string();
+        self.org_directories_requested.remove(&owner);
+        if let Some(composer) = self.composer.as_mut()
+            && repo_owner(&composer.pr.repo) == owner
+            && !matches!(composer.kind, ComposeKind::Handoff(_))
+        {
+            composer.mention_loading = false;
+            match &result {
+                Ok(directory) => {
+                    composer.members = directory.logins();
+                    composer.mention_error = None;
+                }
+                Err(error) => composer.mention_error = Some(error.clone()),
+            }
+        }
+        if let Some(menu) = self.reviewer_menu.as_mut()
+            && repo_owner(&menu.pr.repo) == owner
+            && menu.loading
+        {
+            menu.set_directory(&result);
+        }
+        self.org_directories.insert(owner, result);
+    }
+
+    pub fn set_loaded_find_words(
+        &mut self,
+        pr: &PrRef,
+        base: &str,
+        head: &str,
+        words: Vec<String>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_revision(base, head));
+        if current {
+            self.set_find_words(pr, words);
         }
     }
 
@@ -3532,6 +4319,22 @@ impl App {
     pub fn settle_find(&mut self) {
         if let Some(view) = self.open_view() {
             view.settle_find();
+        }
+    }
+
+    pub fn set_loaded_find_repo(
+        &mut self,
+        pr: &PrRef,
+        base: &str,
+        head: &str,
+        query: &str,
+        result: Result<Vec<GrepHit>, String>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_revision(base, head));
+        if current {
+            self.set_find_repo(pr, query, result);
         }
     }
 
@@ -3578,6 +4381,36 @@ impl App {
                     return;
                 }
                 _ => {}
+            }
+        }
+    }
+
+    pub fn set_loaded_file(
+        &mut self,
+        pr: &PrRef,
+        commit: &str,
+        path: &str,
+        lines: Result<Text<'static>, String>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_head(commit));
+        if current {
+            self.set_file(pr, path, lines);
+        } else if let Some(view) = self.view_for(pr) {
+            for overlay in &mut view.overlays {
+                if let Overlay::File {
+                    path: shown,
+                    lines: slot @ None,
+                    ..
+                } = overlay
+                    && shown == path
+                {
+                    *slot = Some(Err(
+                        "the PR changed while the file loaded; press esc and o again".to_string(),
+                    ));
+                    break;
+                }
             }
         }
     }
@@ -3708,7 +4541,9 @@ impl App {
         repos.dedup();
         for repo in repos {
             match self.open_links.get(repo) {
-                Some(LinksState::Loaded(links)) => index.add_repo(repo, links, true),
+                Some(LinksState::Loaded { links, complete }) => {
+                    index.add_repo(repo, links, *complete)
+                }
                 _ => index.add_repo(repo, loaded.get(repo).map_or(&[], Vec::as_slice), false),
             }
         }
@@ -3820,11 +4655,32 @@ impl App {
         self.open_pr(pr, summary)
     }
 
+    #[cfg(test)]
     pub fn set_open_links(&mut self, repo: String, result: Result<Vec<Link>, String>) {
+        self.set_open_links_result(
+            repo,
+            result.map(|links| crate::stack::OpenLinks {
+                links,
+                complete: true,
+            }),
+        );
+    }
+
+    pub fn set_open_links_result(
+        &mut self,
+        repo: String,
+        result: Result<crate::stack::OpenLinks, String>,
+    ) {
         let selected = self.selected_pr().map(PrSummary::reference);
         match result {
             Ok(links) => {
-                self.open_links.insert(repo, LinksState::Loaded(links));
+                self.open_links.insert(
+                    repo,
+                    LinksState::Loaded {
+                        links: links.links,
+                        complete: links.complete,
+                    },
+                );
             }
             Err(error) => {
                 self.error = Some(format!("linking the stacks of {repo}: {error}"));
@@ -4286,6 +5142,30 @@ impl App {
         self.reselect(selected);
     }
 
+    /// Reconciles a row with your own write. Only the expected own comment delta is
+    /// marked seen; a push or extra comment from someone else stays new.
+    fn apply_own_write(&mut self, row: &PrSummary) {
+        let Some(delta) = self.wrote.get(&row.reference()).copied() else {
+            return;
+        };
+        let pr = row.reference();
+        let Some(base) = self.seen.mark(&row.repo, row.number).cloned() else {
+            self.wrote.remove(&pr);
+            self.seen.record(row);
+            return;
+        };
+        let expected = base.comments.saturating_add(delta);
+        if row.head_oid == base.head && row.comments == expected {
+            self.seen.record_mark(row, &base.head, expected);
+            self.wrote.remove(&pr);
+        } else if row.head_oid == base.head && row.comments < expected {
+            // A stale row before the write landed: keep the expectation for the next fetch.
+        } else {
+            // A head move or extra comments: someone else changed the PR too.
+            self.wrote.remove(&pr);
+        }
+    }
+
     /// A fetched group takes the place of the shown one, keeping the fold you chose.
     /// A shown row newer than the fetched one stays: a fetch that waited while you
     /// read can be older than the detail your own comment brought.
@@ -4306,9 +5186,7 @@ impl App {
             }
         }
         for row in &group.prs {
-            if self.wrote.remove(&row.reference()) {
-                self.seen.record(row);
-            }
+            self.apply_own_write(row);
         }
         self.groups[index] = group;
     }
@@ -4356,15 +5234,24 @@ impl App {
     pub fn forget_colors(&mut self) {
         if let Screen::Detail(view) = &mut self.screen {
             view.diffs.clear();
+            view.diff_requests.clear();
             view.overview = None;
             view.overlays
                 .retain(|overlay| !matches!(overlay, Overlay::File { .. }));
         }
     }
 
-    /// Whether this PR is the one on screen.
-    pub fn shows(&mut self, pr: &PrRef) -> bool {
-        self.view_for(pr).is_some()
+    /// Drops rendered diffs when the renderer configuration changed, even if the names
+    /// stayed the same, so an old command's result cannot be shown as the new one.
+    pub fn set_renderers(&mut self, renderers: Vec<crate::config::Renderer>) {
+        if self.renderers == renderers {
+            return;
+        }
+        self.renderers = renderers;
+        if let Screen::Detail(view) = &mut self.screen {
+            view.diffs.clear();
+            view.diff_requests.clear();
+        }
     }
 
     fn view_for(&mut self, pr: &PrRef) -> Option<&mut DetailView> {
@@ -4395,6 +5282,20 @@ impl App {
         }
     }
 
+    fn revision_mismatch(&mut self, pr: &PrRef, message: &'static str) {
+        let retry = match self.view_for(pr) {
+            Some(view) => {
+                view.revision_retries = view.revision_retries.saturating_add(1);
+                view.outdated = Some(message);
+                view.revision_retries == 1
+            }
+            None => false,
+        };
+        if retry {
+            self.request_reload(pr);
+        }
+    }
+
     pub fn set_loaded_activity(
         &mut self,
         pr: &PrRef,
@@ -4404,33 +5305,66 @@ impl App {
         if !self.is_latest_load(pr, load) {
             return;
         }
-        if let Ok(activity) = &result
-            && let Some(view) = self.view_for(pr)
-            && let Some(summary) = view.newest_summary()
-        {
-            let stamp = Stamp::new(view.load_started, summary);
-            view.activity_stamp = Some(stamp.clone());
-            self.cache.put_activity(pr.clone(), stamp, activity.clone());
+        if let Ok(activity) = &result {
+            let detail_revision = self
+                .view_for(pr)
+                .and_then(|view| view.detail.as_ref())
+                .and_then(|result| result.as_ref().ok())
+                .map(PrDetail::revision);
+            if let Some(revision) = detail_revision.as_ref()
+                && revision != &activity.revision
+            {
+                if let Some(view) = self.view_for(pr) {
+                    view.activity = None;
+                }
+                self.revision_mismatch(
+                    pr,
+                    "GitHub changed while loading the PR; press r to reload",
+                );
+                return;
+            }
+            if detail_revision.is_some() {
+                let stamp = self.view_for(pr).and_then(|view| {
+                    let detail = view.detail.as_ref()?.as_ref().ok()?;
+                    Some(Stamp {
+                        started: view.load_started,
+                        head_oid: activity.revision.head_oid.clone(),
+                        checks: detail.summary.checks.clone(),
+                    })
+                });
+                if let Some(stamp) = stamp {
+                    if let Some(view) = self.view_for(pr) {
+                        view.activity_stamp = Some(stamp.clone());
+                        view.revision_retries = 0;
+                    }
+                    self.cache.put_activity(pr.clone(), stamp, activity.clone());
+                }
+            }
         }
         self.set_activity(pr, result);
     }
 
-    pub fn set_loaded_hunks(
-        &mut self,
-        pr: &PrRef,
-        load: u64,
-        hunks: HashMap<String, Vec<HunkLine>>,
-    ) {
+    pub fn set_loaded_hunks(&mut self, pr: &PrRef, load: u64, hunks: PrHunks) {
         if !self.is_latest_load(pr, load) {
             return;
         }
-        self.set_hunks(pr, hunks);
+        let matches = self
+            .view_for(pr)
+            .and_then(|view| view.detail.as_ref())
+            .and_then(|result| result.as_ref().ok())
+            .is_some_and(|detail| detail.revision() == hunks.revision);
+        if !matches {
+            self.revision_mismatch(pr, "GitHub changed while loading the PR; press r to reload");
+            return;
+        }
+        self.set_hunks(pr, hunks.hunks);
         // The kept activity takes the code too, with the stamp of its own fetch.
-        if let Some(view) = self.view_for(pr)
-            && let Some(stamp) = view.activity_stamp.clone()
-            && let Some(Ok(activity)) = &view.activity
-        {
-            let activity = activity.clone();
+        let kept = self.view_for(pr).and_then(|view| {
+            let stamp = view.activity_stamp.clone()?;
+            let activity = view.activity.as_ref()?.as_ref().ok()?.clone();
+            Some((stamp, activity))
+        });
+        if let Some((stamp, activity)) = kept {
             self.cache.put_activity(pr.clone(), stamp, activity);
         }
     }
@@ -4446,16 +5380,27 @@ impl App {
             _ => None,
         };
         let after = result.as_ref().ok().map(commits);
+        let new_revision = result.as_ref().ok().map(PrDetail::revision);
         // New commits make the files, the clone's refs and every drawn diff stale, as
-        // r would; the activity of this load stays.
-        if before.is_some() && after.is_some() && before != after {
-            let activity = view.activity.take();
+        // r would; only an activity of the same revision is kept.
+        let commits_changed = before.is_some() && after.is_some() && before != after;
+        if commits_changed {
+            let activity = view
+                .activity
+                .take()
+                .filter(|result| match (result, &new_revision) {
+                    (Ok(activity), Some(revision)) => &activity.revision == revision,
+                    _ => false,
+                });
             let (load, started, stamp) = (view.load, view.load_started, view.activity_stamp.take());
             Self::reload(view, &prefs, &renderer_names);
             view.activity = activity;
             view.load = load;
             view.load_started = started;
             view.activity_stamp = stamp;
+        }
+        if commits_changed {
+            self.viewed_sync.retain(|(pr_key, _), _| pr_key != pr);
         }
         if let Ok(detail) = &result {
             let detail = detail.clone();
@@ -4468,9 +5413,49 @@ impl App {
         view.detail = Some(result);
         view.overview = None;
         self.sync_view_stack();
+
+        let mismatch = match self.view_for(pr) {
+            Some(view) => match (&view.detail, &view.activity) {
+                (Some(Ok(detail)), Some(Ok(activity))) => detail.revision() != activity.revision,
+                _ => false,
+            },
+            None => false,
+        };
+        if mismatch {
+            if let Some(view) = self.view_for(pr) {
+                view.activity = None;
+            }
+            self.revision_mismatch(pr, "GitHub changed while loading the PR; press r to reload");
+            return;
+        }
+        let matched = self.view_for(pr).and_then(|view| {
+            let detail = view.detail.as_ref()?.as_ref().ok()?;
+            let activity = view.activity.as_ref()?.as_ref().ok()?;
+            let stamp = Stamp {
+                started: view.load_started,
+                head_oid: activity.revision.head_oid.clone(),
+                checks: detail.summary.checks.clone(),
+            };
+            Some((stamp, activity.clone()))
+        });
+        if let Some((stamp, activity)) = matched {
+            if let Some(view) = self.view_for(pr) {
+                view.activity_stamp = Some(stamp.clone());
+                view.revision_retries = 0;
+            }
+            self.cache.put_activity(pr.clone(), stamp, activity);
+        }
     }
 
     pub fn set_activity(&mut self, pr: &PrRef, result: Result<PrActivity, String>) {
+        if let Ok(activity) = &result
+            && let Some(composer) = self.composer.as_mut()
+            && composer.pr == *pr
+            && composer.sending.is_none()
+            && !composer.confirming
+        {
+            composer.refresh_pending(activity);
+        }
         if let Some(view) = self.view_for(pr) {
             view.activity = Some(result);
             view.overview = None;
@@ -4487,8 +5472,10 @@ impl App {
         }
     }
 
-    pub fn set_files_progress(&mut self, pr: &PrRef, loaded: usize, total: usize) {
-        if let Some(view) = self.view_for(pr) {
+    pub fn set_files_progress(&mut self, pr: &PrRef, load: u64, loaded: usize, total: usize) {
+        if let Some(view) = self.view_for(pr)
+            && view.load == load
+        {
             view.files_progress = Some((loaded, total));
         }
     }
@@ -4501,17 +5488,99 @@ impl App {
         }
     }
 
+    /// Applies a file list only when it belongs to the current view load and revision.
+    pub fn set_loaded_files(
+        &mut self,
+        pr: &PrRef,
+        load: u64,
+        revision: Revision,
+        result: Result<Vec<ChangedFile>, String>,
+    ) {
+        let state = self.view_for(pr).map(|view| {
+            let current = view.load == load;
+            let matches = view
+                .detail
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .is_some_and(|detail| detail.revision() == revision);
+            (current, matches)
+        });
+        match state {
+            Some((true, true)) => {
+                if result.is_ok()
+                    && let Some(view) = self.view_for(pr)
+                {
+                    view.revision_retries = 0;
+                }
+                self.set_files(pr, result);
+            }
+            Some((true, false)) => self.revision_mismatch(
+                pr,
+                "GitHub changed while loading the files; press r to reload",
+            ),
+            _ => {}
+        }
+    }
+
+    fn settle_viewed(
+        &mut self,
+        pr: &PrRef,
+        head_oid: &str,
+        paths: &[String],
+        viewed: bool,
+        saved: bool,
+    ) {
+        let mut restore = Vec::new();
+        for path in paths {
+            let key = (pr.clone(), path.clone());
+            let Some(sync) = self.viewed_sync.get_mut(&key) else {
+                continue;
+            };
+            sync.pending = sync.pending.saturating_sub(1);
+            if saved {
+                sync.confirmed = match viewed {
+                    true => ViewedState::Viewed,
+                    false => ViewedState::Unviewed,
+                };
+            }
+            if sync.pending > 0 {
+                continue;
+            }
+            if !saved {
+                restore.push((path.clone(), sync.confirmed));
+            }
+            self.viewed_sync.remove(&key);
+        }
+        let Some(view) = self.view_for(pr) else {
+            return;
+        };
+        if !view.matches_head(head_oid) {
+            return;
+        }
+        let Some(Ok(files)) = view.files.as_mut() else {
+            return;
+        };
+        for (path, state) in restore {
+            if let Some(file) = files.iter_mut().find(|file| file.path == path) {
+                file.viewed = state;
+            }
+        }
+    }
+
     /// A failed sync puts the checkbox back, so the screen never claims a state GitHub lacks.
     pub fn set_viewed_result(
         &mut self,
         pr: &PrRef,
+        head_oid: &str,
         paths: &[String],
         viewed: bool,
         result: Result<(), String>,
     ) {
-        if let Some(view) = self.view_for(pr) {
-            view.settle_viewed(paths, viewed, result.is_ok());
+        self.pending_viewed = self.pending_viewed.saturating_sub(1);
+        if result.is_err() {
+            self.cache.forget_files(pr);
         }
+        self.settle_viewed(pr, head_oid, paths, viewed, result.is_ok());
         let Err(error) = result else {
             return;
         };
@@ -4618,6 +5687,10 @@ impl App {
         // The agent list opens over the handoff box, so it takes keys first.
         if self.agent_menu.is_some() {
             return self.agent_menu_key(key.code);
+        }
+        // The reviewer menu opens over the review box, so it takes keys first.
+        if self.reviewer_menu.is_some() {
+            return self.reviewer_menu_key(key);
         }
         if self.composer.is_some() {
             return self.composer_key(key);
@@ -4852,7 +5925,25 @@ impl App {
         if self.agent_menu.is_some() {
             return;
         }
+        if let Some(menu) = self.reviewer_menu.as_mut() {
+            if let Some(dismiss) = menu.dismiss.as_mut() {
+                dismiss.cursor.insert(&mut dismiss.message, text.trim());
+                dismiss.error = None;
+            } else {
+                menu.filter_cursor.insert(&mut menu.filter, text.trim());
+                menu.selected = 0;
+                menu.note = None;
+            }
+            return;
+        }
         if let Some(composer) = self.composer.as_mut() {
+            if composer.sending.is_some() {
+                return;
+            }
+            if composer.confirming {
+                composer.confirming = false;
+                return;
+            }
             composer.editor.insert(text);
             return;
         }
@@ -4943,10 +6034,12 @@ impl App {
             // prompt_key lets only y through to the questions below.
             PromptKind::ConfirmDiscard {
                 pr,
-                pull_request_id,
+                review_id,
+                expected,
             } => Some(Action::DiscardReview {
                 pr,
-                pull_request_id,
+                review_id,
+                expected,
             }),
             PromptKind::ConfirmDraft {
                 pr,
@@ -4995,22 +6088,42 @@ impl App {
     }
 
     /// The review and comment box: text keys go to the editor, Tab picks the verdict,
-    /// ctrl+s asks to confirm, and y sends.
+    /// ctrl+s asks to confirm, and y sends. ctrl+r opens the reviewer menu in a review.
     fn composer_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let composer = self.composer.as_mut()?;
-        if composer.sending {
-            return None;
+        {
+            let composer = self.composer.as_mut()?;
+            if composer.sending.is_some() {
+                return None;
+            }
+            if composer.confirming {
+                composer.confirming = false;
+                if matches!(key.code, KeyCode::Char('y' | 'Y')) {
+                    return Some(composer.action());
+                }
+                return None;
+            }
         }
-        if composer.confirming {
-            composer.confirming = false;
-            if matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
-                composer.sending = true;
-                return Some(composer.action());
+        let is_review = self
+            .composer
+            .as_ref()
+            .is_some_and(|composer| matches!(composer.kind, ComposeKind::Review { .. }));
+        if is_review
+            && key.code == KeyCode::Char('r')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            if let Err(error) = self.open_reviewer_menu()
+                && let Some(composer) = self.composer.as_mut()
+            {
+                composer.error = Some(error);
             }
             return None;
         }
+        let composer = self.composer.as_mut()?;
         if key.code == KeyCode::Tab {
-            if !composer.accept_suggestion() {
+            if !composer.accept_suggestion()
+                && !(composer.at_mention()
+                    && (composer.mention_loading || composer.mention_error.is_some()))
+            {
                 composer.next_verdict();
             }
             return None;
@@ -5040,6 +6153,141 @@ impl App {
                 None
             }
         }
+    }
+
+    /// Keys in the reviewer menu: typing filters, Up/Down move, Space ticks, Enter
+    /// applies, ctrl+r re-requests a submitted reviewer, ctrl+d opens a dismissal
+    /// message, and Esc goes back to the review box.
+    fn reviewer_menu_key(&mut self, event: KeyEvent) -> Option<Action> {
+        if self
+            .reviewer_menu
+            .as_ref()
+            .is_some_and(|menu| menu.dismiss.is_some())
+        {
+            return self.dismiss_input_key(event);
+        }
+        let mut close = false;
+        let mut not_changed = false;
+        let mut chosen = None;
+        {
+            let menu = self.reviewer_menu.as_mut()?;
+            menu.note = None;
+            let cancel_asked = std::mem::take(&mut menu.cancel_asked);
+            match event.code {
+                KeyCode::Esc if menu.changed() && !cancel_asked => menu.cancel_asked = true,
+                KeyCode::Esc => {
+                    not_changed = menu.changed();
+                    close = true;
+                }
+                KeyCode::Up => menu.selected = menu.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    let shown = menu.shown().len();
+                    menu.selected = (menu.selected + 1).min(shown.saturating_sub(1));
+                }
+                KeyCode::Char(' ') => menu.toggle(),
+                KeyCode::Enter => match menu.apply_action() {
+                    Ok(Some(action)) => chosen = Some(action),
+                    Ok(None) => close = true,
+                    Err(note) => menu.note = Some(note),
+                },
+                KeyCode::Char('d') if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Err(note) = menu.open_dismiss() {
+                        menu.note = Some(note);
+                    }
+                }
+                KeyCode::Char('r') if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                    match menu.open_rerequest() {
+                        Ok(action) => chosen = Some(action),
+                        Err(note) => menu.note = Some(note),
+                    }
+                }
+                _ => {
+                    if event.modifiers.contains(KeyModifiers::CONTROL)
+                        && crate::line_cursor::text_key(&event).is_none()
+                    {
+                        return None;
+                    }
+                    let before = menu.filter.clone();
+                    menu.filter_cursor.key(&mut menu.filter, event);
+                    if menu.filter != before {
+                        menu.selected = 0;
+                    }
+                }
+            }
+        }
+        if close || chosen.is_some() {
+            self.reviewer_menu = None;
+        }
+        if not_changed {
+            self.error = Some("reviewers not changed".to_string());
+        }
+        chosen
+    }
+
+    /// Keys in the dismissal message line: Enter sends, Esc goes back to the menu.
+    fn dismiss_input_key(&mut self, event: KeyEvent) -> Option<Action> {
+        let action = {
+            let menu = self.reviewer_menu.as_mut()?;
+            if event.code == KeyCode::Esc {
+                menu.dismiss = None;
+                return None;
+            }
+            let pr = menu.pr.clone();
+            let dismiss = menu.dismiss.as_mut()?;
+            if event.code != KeyCode::Enter {
+                if event.modifiers.contains(KeyModifiers::CONTROL)
+                    && crate::line_cursor::text_key(&event).is_none()
+                {
+                    return None;
+                }
+                dismiss.cursor.key(&mut dismiss.message, event);
+                dismiss.error = None;
+                return None;
+            }
+            let message = dismiss.message.trim().to_string();
+            if message.is_empty() {
+                dismiss.error = Some("write a message for the dismissal".to_string());
+                return None;
+            }
+            Some(Action::DismissReview {
+                pr,
+                review_id: dismiss.review_id.clone(),
+                message,
+            })
+        };
+        self.reviewer_menu = None;
+        action
+    }
+
+    /// ctrl+r in the review box: the reviewer menu, over the box.
+    fn open_reviewer_menu(&mut self) -> Result<(), String> {
+        let Some(composer) = self.composer.as_ref() else {
+            return Ok(());
+        };
+        let (pr, pull_request_id) = (composer.pr.clone(), composer.pull_request_id.clone());
+        let (reviewers, review_requests_total) =
+            match self.view_for(&pr).and_then(|view| view.detail.as_ref()) {
+                Some(Ok(detail)) => (detail.reviewers.clone(), detail.review_requests_total),
+                Some(Err(error)) => return Err(error.clone()),
+                None => {
+                    return Err("wait for the PR to load before managing reviewers".to_string());
+                }
+            };
+        let pending = reviewers
+            .iter()
+            .filter(|reviewer| reviewer.state == "requested")
+            .count() as u64;
+        let owner = repo_owner(&pr.repo).to_string();
+        let directory = self.org_directories.get(&owner).cloned();
+        let menu = ReviewerMenu::new(
+            pr,
+            pull_request_id,
+            &reviewers,
+            directory.as_ref(),
+            review_requests_total > pending,
+        );
+        self.reviewer_menu = Some(menu);
+        Ok(())
     }
 
     /// Select lines: j/k move, V starts or ends a range, enter writes the comment, and
@@ -5148,7 +6396,8 @@ impl App {
             author,
             place: format!("{} {}", thread.path, thread.lines),
         };
-        self.composer = Some(Composer::new(view.pr.clone(), detail, activity, kind));
+        let composer = Composer::new(view.pr.clone(), detail, activity, kind);
+        self.set_composer(composer);
         Ok(())
     }
 
@@ -5263,7 +6512,7 @@ impl App {
         let mut composer = Composer::new(view.pr.clone(), detail, activity, kind);
         composer.editor.text = draft.body.clone();
         composer.editor.cursor = draft.body.len();
-        self.composer = Some(composer);
+        self.set_composer(composer);
         Ok(())
     }
 
@@ -5293,7 +6542,8 @@ impl App {
             return Err("wait for the PR to load before commenting".to_string());
         };
         let kind = ComposeKind::LineComment(target);
-        self.composer = Some(Composer::new(view.pr.clone(), detail, activity, kind));
+        let composer = Composer::new(view.pr.clone(), detail, activity, kind);
+        self.set_composer(composer);
         Ok(())
     }
 
@@ -5406,6 +6656,24 @@ impl App {
         }
     }
 
+    pub fn set_loaded_hunk_firsts(
+        &mut self,
+        pr: &PrRef,
+        base: &str,
+        head: &str,
+        path: String,
+        firsts: Vec<crate::line_diff::LineAt>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_revision(base, head));
+        if current {
+            self.set_hunk_firsts(pr, path, firsts);
+        } else if let Some(view) = self.view_for(pr) {
+            view.structure_asked.remove(&path);
+        }
+    }
+
     pub fn set_line_rows(&mut self, pr: &PrRef, path: &str, result: Result<String, String>) {
         let Some(view) = self.view_for(pr) else {
             return;
@@ -5422,6 +6690,52 @@ impl App {
             .and_then(|rows| rows.iter().position(changed))
             .unwrap_or(0);
         mode.rows = Some(rows);
+    }
+
+    pub fn set_loaded_line_rows(
+        &mut self,
+        pr: &PrRef,
+        base: &str,
+        head: &str,
+        path: &str,
+        result: Result<String, String>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_revision(base, head));
+        if current {
+            self.set_line_rows(pr, path, result);
+        } else if let Some(view) = self.view_for(pr)
+            && let Some(mode) = view.line_mode.as_mut().filter(|mode| mode.path == path)
+        {
+            mode.rows = Some(Err(
+                "the PR changed while select lines loaded; press S again".to_string(),
+            ));
+        }
+    }
+
+    pub fn set_loaded_line_names(&mut self, pr: &PrRef, commit: &str, names: Vec<String>) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_commit(commit));
+        if current {
+            self.set_line_names(pr, names);
+        }
+    }
+
+    pub fn set_loaded_definitions(
+        &mut self,
+        pr: &PrRef,
+        head: &str,
+        name: String,
+        result: Result<(Vec<GrepHit>, bool), String>,
+    ) {
+        let current = self
+            .view_for(pr)
+            .is_some_and(|view| view.matches_head(head));
+        if current {
+            self.set_definitions(pr, name, result);
+        }
     }
 
     /// e: the label checklist, ticked with the PR's labels; the repo's list loads next.
@@ -5510,7 +6824,8 @@ impl App {
             comment_only: comment_only_reason(detail),
             drafts: activity.drafts.len(),
         };
-        self.composer = Some(Composer::new(view.pr.clone(), detail, activity, kind));
+        let composer = Composer::new(view.pr.clone(), detail, activity, kind);
+        self.set_composer(composer);
         Ok(())
     }
 
@@ -5579,46 +6894,153 @@ impl App {
         None
     }
 
-    /// X: asks before deleting the pending review.
+    /// X: asks before deleting the exact pending review the user saw.
     fn ask_discard(&mut self) -> Result<(), String> {
         let Screen::Detail(view) = &self.screen else {
             return Ok(());
         };
         let pending = match &view.activity {
-            Some(Ok(activity)) => activity.pending_review.is_some(),
-            _ => false,
+            Some(Ok(activity)) => activity
+                .pending_review
+                .clone()
+                .map(|id| (id, activity.pending_review_state.clone())),
+            _ => None,
         };
-        let Some(detail) = view.loaded().filter(|_| pending) else {
+        let Some((review_id, expected)) = pending else {
             return Err("you have no pending review on this PR".to_string());
         };
         let kind = PromptKind::ConfirmDiscard {
             pr: view.pr.clone(),
-            pull_request_id: detail.id.clone(),
+            review_id,
+            expected,
         };
         self.ask(kind, "");
         Ok(())
     }
 
-    /// A write finished: a sent box closes, a failed one shows why and keeps the text.
-    pub fn set_written(&mut self, pr: &PrRef, result: Result<(), String>) {
-        let note = self.saving.take();
-        let reload_on_error = note.as_ref().is_some_and(|note| note.reload_on_error);
-        if result.is_ok() || reload_on_error {
-            self.reload_after_write = Some(pr.clone());
-            self.cache.forget_activity(pr);
+    /// Registers a GitHub write so its completion updates only its own operation.
+    pub fn begin_write(&mut self, action: &Action) -> Option<u64> {
+        let note = action.save_note()?;
+        let pr = action.write_pr()?.clone();
+        self.next_write += 1;
+        let id = self.next_write;
+        let composer = action.is_composer_write();
+        let own_comments = match action {
+            Action::SubmitReview { body, .. } if !body.trim().is_empty() => 1,
+            Action::AddComment { .. } | Action::ReplyToThread { .. } => 1,
+            _ => 0,
+        };
+        self.writes.insert(
+            id,
+            PendingWrite {
+                pr,
+                note,
+                composer,
+                own_comments,
+            },
+        );
+        if composer && let Some(composer) = self.composer.as_mut() {
+            composer.error = None;
+            composer.sending = Some(id);
         }
-        if result.is_ok() {
-            self.wrote.insert(pr.clone());
-            self.saved = note.map(|note| note.done.to_string());
+        self.sync_saving();
+        Some(id)
+    }
+
+    pub fn viewed_write_started(&mut self) {
+        self.pending_viewed = self.pending_viewed.saturating_add(1);
+    }
+
+    pub fn pending_write_count(&self) -> usize {
+        self.writes.len() + self.pending_viewed as usize
+    }
+
+    pub fn begin_agent_lookup(&mut self) -> u64 {
+        self.next_request += 1;
+        self.agent_request = Some(self.next_request);
+        self.next_request
+    }
+
+    pub fn set_agent_targets(
+        &mut self,
+        request: u64,
+        targets: Vec<crate::handoff::Target>,
+        message: String,
+        values: crate::handoff::Values,
+    ) {
+        if self.agent_request != Some(request) || self.composer.is_none() {
+            return;
         }
-        let Some(composer) = self.composer.as_mut().filter(|composer| &composer.pr == pr) else {
-            self.error = result.err();
+        self.agent_request = None;
+        self.agent_menu = Some(AgentMenu {
+            targets,
+            selected: 0,
+            message,
+            values,
+        });
+    }
+
+    fn sync_saving(&mut self) {
+        self.saving = self
+            .writes
+            .iter()
+            .max_by_key(|(id, _)| **id)
+            .map(|(_, write)| write.note);
+    }
+
+    fn request_reload(&mut self, pr: &PrRef) {
+        if !self.reload_after_write.contains(pr) {
+            self.reload_after_write.push(pr.clone());
+        }
+    }
+
+    /// A write finished: only its own composer or error state is touched.
+    pub fn set_written(&mut self, id: u64, pr: &PrRef, result: Result<(), String>) {
+        let Some(pending) = self.writes.remove(&id) else {
             return;
         };
-        composer.sending = false;
-        match result {
-            Ok(()) => self.composer = None,
-            Err(error) => composer.error = Some(error),
+        if pending.pr != *pr {
+            self.writes.insert(id, pending);
+            return;
+        }
+        let note = pending.note;
+        let ok = result.is_ok();
+        let failure = result.err();
+        self.sync_saving();
+        if ok || note.reload_on_error {
+            self.request_reload(&pending.pr);
+            self.cache.forget_activity(&pending.pr);
+        }
+        if ok {
+            self.wrote.insert(pending.pr.clone(), pending.own_comments);
+            if id >= self.last_saved_write {
+                self.last_saved_write = id;
+                self.saved = Some(note.done.to_string());
+            }
+        }
+        if pending.composer {
+            let owns = self
+                .composer
+                .as_ref()
+                .is_some_and(|composer| composer.pr == pending.pr && composer.sending == Some(id));
+            if owns {
+                if ok {
+                    if note.keeps_composer {
+                        if let Some(composer) = self.composer.as_mut() {
+                            composer.sending = None;
+                        }
+                    } else {
+                        self.composer = None;
+                    }
+                } else if let Some(composer) = self.composer.as_mut() {
+                    composer.sending = None;
+                    composer.error = failure;
+                }
+            } else if let Some(error) = failure {
+                self.error = Some(error);
+            }
+        } else if let Some(error) = failure {
+            self.error = Some(error);
         }
     }
 
@@ -5708,7 +7130,26 @@ impl App {
             Screen::Inbox => None,
         };
         if let Some(fresh) = fresh {
-            self.seen.record(&fresh);
+            let pr = fresh.reference();
+            if let Some(delta) = self.wrote.get(&pr).copied() {
+                if let Some(base) = self.seen.mark(&fresh.repo, fresh.number).cloned() {
+                    let expected = base.comments.saturating_add(delta);
+                    if fresh.head_oid == base.head && fresh.comments == expected {
+                        self.seen.record_mark(&fresh, &base.head, expected);
+                        self.wrote.remove(&pr);
+                    } else if fresh.head_oid == base.head && fresh.comments < expected {
+                        // The detail still predates the write; keep the expectation.
+                    } else {
+                        // The detail holds someone else's change too; leave it marked new.
+                        self.wrote.remove(&pr);
+                    }
+                } else {
+                    self.wrote.remove(&pr);
+                    self.seen.record(&fresh);
+                }
+            } else {
+                self.seen.record(&fresh);
+            }
             let rows = self
                 .groups
                 .iter_mut()
@@ -5887,7 +7328,9 @@ impl App {
             KeyCode::Char('K') if diff_pane => view.scroll_diff(-3),
             KeyCode::Char(' ') | KeyCode::PageDown if diff_pane => view.scroll_diff(20),
             KeyCode::Char('b') | KeyCode::PageUp if diff_pane => view.scroll_diff(-20),
-            KeyCode::Char('v') if view.tab == Tab::Files => return view.toggle_viewed(),
+            KeyCode::Char('v') if view.tab == Tab::Files => {
+                return view.toggle_viewed(&mut self.viewed_sync);
+            }
             KeyCode::Char('y') if view.tab == Tab::Files => {
                 let path = view.selected_row_path()?;
                 self.saved = Some(format!("copied {path}"));
@@ -6129,13 +7572,14 @@ fn diff_job(pr: &PrRef, repo: &LocalRepo, detail: &PrDetail, key: DiffKey) -> Di
         DiffTarget::File(path) => {
             let old = repo.renames.get(path).cloned();
             let paths = old.into_iter().chain([path.clone()]).collect();
-            (detail.base_oid.clone(), detail.head_oid.clone(), paths)
+            (repo.merge_base.clone(), detail.head_oid.clone(), paths)
         }
         DiffTarget::Commit(oid) => (format!("{oid}~1"), oid.clone(), Vec::new()),
     };
     DiffJob {
         pr: pr.clone(),
         key,
+        request: 0,
         dir: repo.dir.clone(),
         base,
         head,
@@ -6199,6 +7643,31 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn org_directory(logins: &[&str]) -> OrgDirectory {
+        OrgDirectory {
+            members: logins
+                .iter()
+                .map(|login| crate::github::OrgMember {
+                    id: format!("U_{login}"),
+                    login: login.to_string(),
+                })
+                .collect(),
+            teams: Vec::new(),
+        }
+    }
+
+    fn finish_write(app: &mut App, pr: &PrRef, result: Result<(), String>) {
+        let action = Action::ReplyToThread {
+            pr: pr.clone(),
+            pull_request_id: "PR_node".to_string(),
+            thread: "T_test".to_string(),
+            body: "ok".to_string(),
+            pending_review: None,
+        };
+        let id = app.begin_write(&action).expect("test write");
+        app.set_written(id, pr, result);
     }
 
     fn with_modifier(character: char, modifiers: KeyModifiers) -> KeyEvent {
@@ -6877,7 +8346,7 @@ mod tests {
     fn your_write_drops_the_kept_activity() {
         let (mut app, reference) = opened_sample();
         load_activity(&mut app, &reference);
-        app.set_written(&reference, Ok(()));
+        finish_write(&mut app, &reference, Ok(()));
         app.handle_key(key(KeyCode::Char('h')));
         app.handle_key(key(KeyCode::Enter));
         assert!(
@@ -7178,7 +8647,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         app.set_detail(&reference, Ok(detail.clone()));
         // You comment, then leave before the PR loads again.
-        app.set_written(&reference, Ok(()));
+        finish_write(&mut app, &reference, Ok(()));
         app.handle_key(key(KeyCode::Char('h')));
 
         let configs = [GroupConfig {
@@ -7226,7 +8695,7 @@ mod tests {
         app.set_group(generation, 0, Ok(before), Utc::now());
         app.settle_background(std::time::Instant::now());
         // You comment, and the PR reloads with it.
-        app.set_written(&reference, Ok(()));
+        finish_write(&mut app, &reference, Ok(()));
         let commented = PrSummary {
             comments: detail.summary.comments + 1,
             updated_at: detail.summary.updated_at + chrono::Duration::minutes(1),
@@ -8118,6 +9587,944 @@ mod tests {
     }
 
     #[test]
+    fn tab_in_a_comment_completes_an_at_mention_from_the_org_once() {
+        let (mut app, pr) = files_tab(vec![file("a.rs", ViewedState::Unviewed)]);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.take_org_directory_request(), Some(pr.clone()));
+        assert_eq!(
+            app.take_org_directory_request(),
+            None,
+            "one request while it loads"
+        );
+        app.set_org_directory(&pr, Ok(org_directory(&["Alice", "bob"])));
+        let suggestion = |app: &App| app.composer.as_ref().and_then(Composer::suggestion);
+        type_text(&mut app, "hey @AL");
+        assert_eq!(
+            suggestion(&app).as_deref(),
+            Some("ice"),
+            "matches the login ignoring case"
+        );
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(
+            app.composer.as_ref().unwrap().editor.text,
+            "hey @Alice",
+            "keeps the login as the organization spells it"
+        );
+        app.handle_key(key(KeyCode::Tab));
+        assert!(
+            matches!(
+                &app.composer.as_ref().unwrap().kind,
+                ComposeKind::Review {
+                    verdict: Verdict::Approve,
+                    ..
+                }
+            ),
+            "with no suggestion, Tab still picks the verdict"
+        );
+
+        app.composer = None;
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.take_org_directory_request(), None, "the list is cached");
+        assert_eq!(app.composer.as_ref().unwrap().members.len(), 2);
+    }
+
+    #[test]
+    fn a_mention_needs_at_at_a_word_boundary_and_the_cursor_at_its_end() {
+        let words = ["alice".to_string()];
+        let completed = |before: &str, after: &str| {
+            mention_prefix(before, after)
+                .and_then(|typed| completion_from(&words, typed))
+                .map(|completion| (completion.word, completion.rest))
+        };
+        assert_eq!(
+            completed("hi @al", ""),
+            Some(("alice".to_string(), "ice".to_string()))
+        );
+        assert_eq!(
+            completed("hi @al", ", rest"),
+            Some(("alice".to_string(), "ice".to_string())),
+            "a comma after the cursor does not end the mention"
+        );
+        assert_eq!(
+            completed("hi (@al", ""),
+            Some(("alice".to_string(), "ice".to_string())),
+            "punctuation before @ starts a mention"
+        );
+        assert_eq!(
+            completed("mail me@al", ""),
+            None,
+            "an email address is not a mention"
+        );
+        assert_eq!(
+            completed("@al", "ice"),
+            None,
+            "the cursor is inside the mention"
+        );
+        assert_eq!(completed("hi @al,", ""), None, "the mention ended");
+        assert_eq!(completed("@", ""), None, "a bare @ has no suggestion");
+    }
+
+    #[test]
+    fn a_failed_org_fetch_leaves_mentions_empty_without_asking_again() {
+        let (mut app, pr) = files_tab(vec![file("a.rs", ViewedState::Unviewed)]);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.take_org_directory_request(), Some(pr.clone()));
+        app.set_org_directory(&pr, Err("offline".to_string()));
+        assert_eq!(app.take_org_directory_request(), None);
+        type_text(&mut app, "@al");
+        assert_eq!(app.composer.as_ref().and_then(Composer::suggestion), None);
+    }
+
+    #[test]
+    fn tab_completes_mentions_in_comment_edits_too() {
+        let (mut app, pr) = lines_with_a_draft(2);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            app.composer.as_ref().map(|composer| &composer.kind),
+            Some(ComposeKind::EditDraft { .. })
+        ));
+        app.set_org_directory(&pr, Ok(org_directory(&["bob"])));
+        type_text(&mut app, " hi @bo");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(
+            app.composer.as_ref().unwrap().editor.text,
+            "Draft note hi @bob"
+        );
+    }
+
+    #[test]
+    fn ctrl_r_in_a_review_opens_the_reviewer_checklist_and_adds_a_member() {
+        let (mut app, pr) = files_tab(vec![file("a.rs", ViewedState::Unviewed)]);
+        let directory = OrgDirectory {
+            members: vec![
+                crate::github::OrgMember {
+                    id: "U_alice".to_string(),
+                    login: "alice".to_string(),
+                },
+                crate::github::OrgMember {
+                    id: "U_lead".to_string(),
+                    login: "lead".to_string(),
+                },
+            ],
+            teams: vec![
+                crate::github::OrgTeam {
+                    id: "T_core".to_string(),
+                    name: "core".to_string(),
+                },
+                crate::github::OrgTeam {
+                    id: "T_backend".to_string(),
+                    name: "backend".to_string(),
+                },
+            ],
+        };
+        app.set_org_directory(&pr, Ok(directory));
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "keep me");
+        assert!(app.handle_key(ctrl('r')).is_none());
+        let menu = app
+            .reviewer_menu
+            .as_ref()
+            .expect("ctrl+r opens the reviewer menu");
+        let names: Vec<&str> = menu.rows.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, ["lead", "backend", "peer", "alice", "core"]);
+        assert_eq!(menu.current, HashSet::from([0, 1]));
+        assert_eq!(menu.chosen, HashSet::from([0, 1]));
+        assert!(!menu.changed());
+        assert!(menu.rows[0].is_pending());
+        assert!(menu.rows[2].can_dismiss());
+
+        type_text(&mut app, "ali");
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.reviewer_menu.as_ref().unwrap().chosen.contains(&3));
+        let Some(action) = app.handle_key(key(KeyCode::Enter)) else {
+            panic!("enter requests the ticked member");
+        };
+        let Action::UpdateReviewers { requested, .. } = &action else {
+            panic!("enter applies the reviewer checklist");
+        };
+        assert_eq!(requested.users, ["U_lead", "U_alice"]);
+        assert_eq!(requested.teams, ["T_backend"]);
+        assert!(requested.bots.is_empty());
+        assert!(app.reviewer_menu.is_none());
+        assert_eq!(
+            app.composer.as_ref().unwrap().editor.text,
+            "keep me",
+            "the review text stays in the box"
+        );
+        let note = action
+            .save_note()
+            .expect("a reviewer write has a footer note");
+        assert!(note.keeps_composer);
+        let id = app.begin_write(&action).expect("reviewer write id");
+        assert_eq!(app.composer.as_ref().unwrap().sending, Some(id));
+        app.set_written(id, &pr, Ok(()));
+        let composer = app
+            .composer
+            .as_ref()
+            .expect("a reviewer write keeps the review box open");
+        assert_eq!(composer.editor.text, "keep me");
+        assert!(composer.sending.is_none());
+        assert!(app.reload_after_write.contains(&pr));
+        assert_eq!(app.saved.as_deref(), Some("reviewers saved"));
+    }
+
+    #[test]
+    fn the_reviewer_checklist_applies_adds_and_drops_together() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.set_org_directory(&pr, Ok(org_directory(&["alice"])));
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(ctrl('r'));
+        // Rows: 0 lead pending, 1 backend pending, 2 peer approved, 3 alice candidate.
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char(' ')));
+        let Some(action) = app.handle_key(key(KeyCode::Enter)) else {
+            panic!("enter applies all the ticks");
+        };
+        let Action::UpdateReviewers { requested, .. } = &action else {
+            panic!("enter applies the reviewer checklist");
+        };
+        assert_eq!(requested.teams, ["T_backend"], "unticked lead is dropped");
+        assert_eq!(requested.users, ["U_alice"], "ticked candidate is added");
+        assert!(requested.bots.is_empty());
+        let id = app.begin_write(&action).expect("reviewer write id");
+        app.set_written(id, &pr, Ok(()));
+        assert!(app.composer.is_some());
+    }
+
+    #[test]
+    fn ctrl_r_rerequests_a_selected_submitted_reviewer_without_a_checkbox() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.set_org_directory(&pr, Ok(org_directory(&[])));
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "keep me");
+        app.handle_key(ctrl('r'));
+        type_text(&mut app, "peer");
+        let before = app.reviewer_menu.as_ref().unwrap().chosen.clone();
+        app.handle_key(key(KeyCode::Char(' ')));
+        let menu = app.reviewer_menu.as_ref().unwrap();
+        assert_eq!(menu.chosen, before, "submitted reviewers take no tick");
+        assert!(
+            menu.note
+                .as_deref()
+                .unwrap()
+                .contains("pending requests and candidates")
+        );
+        let Some(action) = app.handle_key(ctrl('r')) else {
+            panic!("ctrl+r re-requests the selected reviewer");
+        };
+        let Action::RerequestReview { ids, .. } = &action else {
+            panic!("ctrl+r sends a re-request");
+        };
+        assert_eq!(ids.users, ["U_peer"]);
+        assert!(ids.bots.is_empty() && ids.teams.is_empty());
+        assert!(app.reviewer_menu.is_none());
+        assert_eq!(app.composer.as_ref().unwrap().editor.text, "keep me");
+        let note = action.save_note().expect("a re-request has a footer note");
+        assert!(note.keeps_composer);
+        let id = app.begin_write(&action).expect("re-request write id");
+        app.set_written(id, &pr, Ok(()));
+        assert!(app.composer.is_some());
+        assert_eq!(app.saved.as_deref(), Some("review requested again"));
+
+        app.handle_key(ctrl('r'));
+        type_text(&mut app, "lead");
+        assert!(app.handle_key(ctrl('r')).is_none());
+        assert!(
+            app.reviewer_menu
+                .as_ref()
+                .unwrap()
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("only a submitted reviewer")
+        );
+    }
+
+    #[test]
+    fn the_reviewer_checklist_needs_a_change_to_apply_and_esc_asks_first() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.set_org_directory(&pr, Ok(org_directory(&[])));
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(ctrl('r'));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(
+            app.reviewer_menu.is_none(),
+            "enter closes with nothing to apply"
+        );
+        app.handle_key(ctrl('r'));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.reviewer_menu.is_some(), "first esc keeps changes");
+        assert!(app.reviewer_menu.as_ref().unwrap().cancel_asked);
+        app.handle_key(key(KeyCode::Down));
+        assert!(
+            !app.reviewer_menu.as_ref().unwrap().cancel_asked,
+            "another key takes it back"
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.reviewer_menu.is_none());
+        assert_eq!(app.error.as_deref(), Some("reviewers not changed"));
+    }
+
+    #[test]
+    fn the_reviewer_filter_takes_x_and_d_and_space_ticks() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.set_org_directory(&pr, Ok(org_directory(&["dave", "xena"])));
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(ctrl('r'));
+        type_text(&mut app, "dave");
+        let menu = app.reviewer_menu.as_ref().unwrap();
+        assert_eq!(menu.filter, "dave");
+        assert_eq!(menu.shown().len(), 1);
+        assert_eq!(menu.shown()[0].1.name, "dave");
+        app.handle_key(key(KeyCode::Char(' ')));
+        let menu = app.reviewer_menu.as_ref().unwrap();
+        assert!(menu.chosen.contains(&menu.shown()[0].0));
+    }
+
+    #[test]
+    fn the_reviewer_menu_dismisses_a_review_with_a_required_message() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.set_org_directory(&pr, Ok(org_directory(&[])));
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "keep me");
+        app.handle_key(ctrl('r'));
+        type_text(&mut app, "peer");
+        app.handle_key(ctrl('d'));
+        assert!(app.reviewer_menu.as_ref().unwrap().dismiss.is_some());
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(
+            app.reviewer_menu
+                .as_ref()
+                .unwrap()
+                .dismiss
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("message")
+        );
+        app.handle_key(key(KeyCode::Esc));
+        let menu = app.reviewer_menu.as_ref().unwrap();
+        assert!(menu.dismiss.is_none(), "esc goes back to the reviewer menu");
+        app.handle_key(ctrl('d'));
+        type_text(&mut app, "outdated");
+        let Some(action) = app.handle_key(key(KeyCode::Enter)) else {
+            panic!("enter sends the dismissal");
+        };
+        let Action::DismissReview {
+            review_id, message, ..
+        } = &action
+        else {
+            panic!("enter dismisses the selected review");
+        };
+        assert_eq!(review_id, "R_peer");
+        assert_eq!(message, "outdated");
+        assert!(app.reviewer_menu.is_none());
+        assert_eq!(app.composer.as_ref().unwrap().editor.text, "keep me");
+
+        let id = app.begin_write(&action).expect("dismissal write id");
+        app.set_written(id, &pr, Err("GitHub said no".to_string()));
+        let composer = app
+            .composer
+            .as_ref()
+            .expect("a failed dismissal keeps the review box open");
+        assert_eq!(composer.editor.text, "keep me");
+        assert_eq!(composer.error.as_deref(), Some("GitHub said no"));
+        assert!(composer.sending.is_none());
+    }
+
+    #[test]
+    fn ctrl_d_waits_for_enter_to_apply_reviewer_ticks() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.set_org_directory(&pr, Ok(org_directory(&[])));
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(ctrl('r'));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(ctrl('d'));
+        assert!(
+            app.reviewer_menu
+                .as_ref()
+                .unwrap()
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("enter applies")
+        );
+        assert!(app.reviewer_menu.as_ref().unwrap().dismiss.is_none());
+    }
+
+    #[test]
+    fn the_reviewer_menu_loads_org_candidates_when_the_directory_arrives() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(ctrl('r'));
+        let menu = app.reviewer_menu.as_ref().unwrap();
+        assert!(menu.loading);
+        assert_eq!(
+            menu.rows.len(),
+            3,
+            "the PR's reviewers before the directory"
+        );
+        app.set_org_directory(&pr, Ok(org_directory(&["alice"])));
+        let menu = app.reviewer_menu.as_ref().unwrap();
+        assert!(!menu.loading);
+        assert_eq!(menu.rows.last().unwrap().name, "alice");
+        assert_eq!(app.composer.as_ref().unwrap().members, ["alice"]);
+    }
+
+    #[test]
+    fn discarding_a_review_binds_the_prompt_and_action_to_the_review_id() {
+        let (mut app, pr) = files_tab(vec![]);
+        if let Some(Ok(activity)) = view_mut(&mut app).activity.as_mut() {
+            activity.pending_review = Some("PRR_1".to_string());
+        }
+        app.handle_key(key(KeyCode::Char('X')));
+        match app.prompt.as_ref().map(|prompt| &prompt.kind) {
+            Some(PromptKind::ConfirmDiscard { review_id, .. }) => {
+                assert_eq!(review_id, "PRR_1");
+            }
+            other => panic!("expected a discard prompt, got {other:?}"),
+        }
+        type_text(&mut app, "y");
+        let Some(Action::DiscardReview {
+            pr: to, review_id, ..
+        }) = app.handle_key(key(KeyCode::Enter))
+        else {
+            panic!("y and enter discard the bound review");
+        };
+        assert_eq!((to, review_id.as_str()), (pr, "PRR_1"));
+    }
+
+    #[test]
+    fn a_review_submission_carries_the_pending_review_snapshot() {
+        let (mut app, _) = files_tab(vec![]);
+        let snapshot = PendingReviewSnapshot {
+            id: "PRR_1".to_string(),
+            commit_oid: Some("head999".to_string()),
+            body: String::new(),
+            comment_ids: vec!["C1".to_string()],
+            comment_count: 1,
+        };
+        if let Some(Ok(activity)) = view_mut(&mut app).activity.as_mut() {
+            activity.pending_review = Some("PRR_1".to_string());
+            activity.pending_review_state = Some(snapshot.clone());
+        }
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "ship it");
+        app.handle_key(ctrl('s'));
+        let Some(Action::SubmitReview { pending, .. }) = app.handle_key(key(KeyCode::Char('y')))
+        else {
+            panic!("y sends the review");
+        };
+        assert_eq!(pending, Some(snapshot));
+    }
+
+    #[test]
+    fn only_y_confirms_and_paste_cannot_change_a_confirmed_or_sending_box() {
+        let (mut app, _) = files_tab(vec![]);
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "ship it");
+        app.handle_key(ctrl('s'));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(!app.composer.as_ref().unwrap().confirming);
+        app.handle_key(ctrl('s'));
+        app.handle_paste(" more");
+        assert!(!app.composer.as_ref().unwrap().confirming);
+        assert_eq!(app.composer.as_ref().unwrap().editor.text, "ship it");
+        app.handle_key(ctrl('s'));
+        let Some(action) = app.handle_key(key(KeyCode::Char('y'))) else {
+            panic!("y sends the review");
+        };
+        let id = app.begin_write(&action).expect("review write id");
+        assert_eq!(app.composer.as_ref().unwrap().sending, Some(id));
+        app.handle_paste(" changed");
+        assert_eq!(app.composer.as_ref().unwrap().editor.text, "ship it");
+    }
+
+    #[test]
+    fn an_unrelated_write_does_not_close_an_open_composer() {
+        let (mut app, pr) = files_tab(vec![]);
+        let resolve = Action::ResolveThread {
+            pr: pr.clone(),
+            thread: "T1".to_string(),
+            resolved: true,
+        };
+        let id = app.begin_write(&resolve).expect("resolve write id");
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "keep me");
+        app.set_written(id, &pr, Ok(()));
+        assert_eq!(app.composer.as_ref().unwrap().editor.text, "keep me");
+        assert_eq!(app.saved.as_deref(), Some("thread resolved"));
+        assert!(app.reload_after_write.contains(&pr));
+    }
+
+    #[test]
+    fn out_of_order_writes_keep_their_own_notes_and_errors() {
+        let (mut app, pr) = files_tab(vec![]);
+        let labels = Action::SetLabels {
+            pr: pr.clone(),
+            pull_request_id: "PR_node".to_string(),
+            add: vec!["L1".to_string()],
+            remove: Vec::new(),
+        };
+        let resolve = Action::ResolveThread {
+            pr: pr.clone(),
+            thread: "T1".to_string(),
+            resolved: true,
+        };
+        let first = app.begin_write(&labels).expect("labels write id");
+        let second = app.begin_write(&resolve).expect("resolve write id");
+        assert_eq!(
+            app.saving.map(|note| note.doing),
+            Some("resolving the thread...")
+        );
+        app.set_written(second, &pr, Ok(()));
+        assert_eq!(app.saved.as_deref(), Some("thread resolved"));
+        assert_eq!(
+            app.saving.map(|note| note.doing),
+            Some("saving labels to GitHub...")
+        );
+        app.set_written(first, &pr, Err("label not found".to_string()));
+        assert_eq!(app.error.as_deref(), Some("label not found"));
+        assert_eq!(app.saved.as_deref(), Some("thread resolved"));
+        assert!(app.reload_after_write.contains(&pr));
+    }
+
+    #[test]
+    fn an_unrelated_failed_write_leaves_another_composer_alone() {
+        let (mut app, pr) = files_tab(vec![]);
+        let resolve = Action::ResolveThread {
+            pr: pr.clone(),
+            thread: "T1".to_string(),
+            resolved: true,
+        };
+        let id = app.begin_write(&resolve).expect("resolve write id");
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "draft");
+        app.set_written(id, &pr, Err("thread gone".to_string()));
+        let composer = app.composer.as_ref().expect("the new composer stays open");
+        assert_eq!(composer.editor.text, "draft");
+        assert!(composer.error.is_none());
+        assert_eq!(app.error.as_deref(), Some("thread gone"));
+    }
+
+    #[test]
+    fn stale_files_and_diff_results_cannot_replace_the_current_request() {
+        let (mut app, pr) = files_tab(vec![]);
+        let old_job = app.take_files_request().expect("files job");
+        let new_load = app.start_load(&pr).expect("new load");
+        let revision = crate::model::tests::sample_detail().revision();
+        app.set_loaded_files(
+            &pr,
+            new_load,
+            revision.clone(),
+            Ok(vec![file("new.rs", ViewedState::Unviewed)]),
+        );
+        app.set_loaded_files(
+            &pr,
+            old_job.load,
+            old_job.revision.clone(),
+            Ok(vec![file("old.rs", ViewedState::Unviewed)]),
+        );
+        let paths: Vec<&str> = view(&app)
+            .loaded_files()
+            .unwrap()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(paths, ["new.rs"]);
+        let mut wrong = revision.clone();
+        wrong.head_oid = "other".to_string();
+        app.set_loaded_files(
+            &pr,
+            new_load,
+            wrong,
+            Ok(vec![file("wrong.rs", ViewedState::Unviewed)]),
+        );
+        assert_eq!(
+            view(&app).loaded_files().unwrap()[0].path,
+            "new.rs",
+            "a mismatched revision is rejected"
+        );
+
+        ready_repo(&mut app, &pr);
+        view_mut(&mut app).diff_width = 80;
+        let old = app.take_diff_request().expect("old diff");
+        app.forget_colors();
+        let new = app.take_diff_request().expect("new diff");
+        assert_ne!(old.request, new.request);
+        app.set_diff_result(
+            &pr,
+            old.key.clone(),
+            old.request,
+            crate::highlight::to_text(b"stale\n", None),
+        );
+        assert!(
+            matches!(view(&app).diffs.get(&new.key), Some(DiffOutput::Pending)),
+            "the old render cannot fill the new request"
+        );
+        app.set_diff_result(
+            &pr,
+            new.key.clone(),
+            new.request,
+            crate::highlight::to_text(b"fresh\n", None),
+        );
+        assert!(matches!(
+            view(&app).diffs.get(&new.key),
+            Some(DiffOutput::Done(Ok(_)))
+        ));
+    }
+
+    #[test]
+    fn stale_repo_and_activity_results_are_dropped() {
+        let (mut app, pr) = files_tab(vec![]);
+        let job = app.take_repo_request().expect("repo job");
+        let clone = || LocalRepo {
+            dir: PathBuf::from("/clone"),
+            renames: HashMap::new(),
+            merge_base: "base000".to_string(),
+        };
+        app.set_repo_result(&pr, job.request + 99, Ok(clone()));
+        assert!(matches!(view(&app).repo, RepoState::Busy(_)));
+        app.set_repo_result(&pr, job.request, Ok(clone()));
+        assert!(matches!(view(&app).repo, RepoState::Ready(_)));
+
+        let load = app.start_load(&pr).expect("load");
+        let mut old = crate::model::tests::sample_activity();
+        old.revision.head_oid = "old".to_string();
+        app.set_loaded_activity(&pr, load, Ok(old));
+        assert!(view(&app).activity.is_none());
+        assert_eq!(
+            view(&app).outdated,
+            Some("GitHub changed while loading the PR; press r to reload")
+        );
+        assert!(app.reload_after_write.contains(&pr));
+    }
+
+    #[test]
+    fn renderer_config_changes_drop_old_diff_requests() {
+        let (mut app, pr) = files_tab(vec![file("a.rs", ViewedState::Unviewed)]);
+        ready_repo(&mut app, &pr);
+        view_mut(&mut app).diff_width = 80;
+        let job = app.take_diff_request().expect("diff job");
+        let mut renderers = crate::config::default_renderers();
+        renderers[0].command.push_str(" --extra");
+        app.set_renderers(renderers);
+        app.set_diff_result(
+            &pr,
+            job.key.clone(),
+            job.request,
+            crate::highlight::to_text(b"old\n", None),
+        );
+        assert!(view(&app).diffs.is_empty());
+    }
+
+    #[test]
+    fn seen_marks_only_the_own_comment_when_the_pr_has_no_other_update() {
+        let detail = crate::model::tests::sample_detail();
+        let reference = detail.summary.reference();
+        let baseline = detail.summary.clone();
+        let setup = || {
+            let mut app = app_with(vec![group("A", &[baseline.number], false)]);
+            app.groups[0].prs[0] = baseline.clone();
+            app.list_state.select(Some(1));
+            app.handle_key(key(KeyCode::Enter));
+            app.set_detail(&reference, Ok(detail.clone()));
+            app.handle_key(key(KeyCode::Char('h')));
+            app.handle_key(key(KeyCode::Enter));
+            app.set_detail(&reference, Ok(detail.clone()));
+            app
+        };
+        let configs = [GroupConfig {
+            title: "A".to_string(),
+            query: String::new(),
+            collapsed: false,
+        }];
+        let fetch = |app: &mut App, row: &PrSummary| {
+            let generation = app.start_inbox(&configs);
+            let mut fresh = group("A", &[row.number], false);
+            fresh.prs[0] = row.clone();
+            app.set_group(generation, 0, Ok(fresh), Utc::now());
+        };
+
+        let mut own = setup();
+        finish_write(&mut own, &reference, Ok(()));
+        own.handle_key(key(KeyCode::Char('h')));
+        let commented = PrSummary {
+            comments: baseline.comments + 1,
+            ..baseline.clone()
+        };
+        fetch(&mut own, &commented);
+        assert!(!own.seen.is_new(&own.groups[0].prs[0]), "own comment");
+
+        let mut both = setup();
+        finish_write(&mut both, &reference, Ok(()));
+        both.handle_key(key(KeyCode::Char('h')));
+        let external = PrSummary {
+            comments: baseline.comments + 2,
+            ..baseline.clone()
+        };
+        fetch(&mut both, &external);
+        assert!(
+            both.seen.is_new(&both.groups[0].prs[0]),
+            "another comment is not hidden by your own"
+        );
+
+        let mut pushed = setup();
+        finish_write(&mut pushed, &reference, Ok(()));
+        pushed.handle_key(key(KeyCode::Char('h')));
+        let external_push = PrSummary {
+            comments: baseline.comments + 1,
+            head_oid: "elsewhere".to_string(),
+            ..baseline.clone()
+        };
+        fetch(&mut pushed, &external_push);
+        assert!(
+            pushed.seen.is_new(&pushed.groups[0].prs[0]),
+            "an external push stays new"
+        );
+    }
+
+    #[test]
+    fn a_stale_row_does_not_consume_the_own_comment_expectation() {
+        let detail = crate::model::tests::sample_detail();
+        let reference = detail.summary.reference();
+        let baseline = detail.summary.clone();
+        let mut app = app_with(vec![group("A", &[baseline.number], false)]);
+        app.groups[0].prs[0] = baseline.clone();
+        app.list_state.select(Some(1));
+        app.handle_key(key(KeyCode::Enter));
+        app.set_detail(&reference, Ok(detail.clone()));
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Enter));
+        app.set_detail(&reference, Ok(detail.clone()));
+        finish_write(&mut app, &reference, Ok(()));
+        app.handle_key(key(KeyCode::Char('h')));
+        let configs = [GroupConfig {
+            title: "A".to_string(),
+            query: String::new(),
+            collapsed: false,
+        }];
+        let fetch = |app: &mut App, row: &PrSummary| {
+            let generation = app.start_inbox(&configs);
+            let mut fresh = group("A", &[row.number], false);
+            fresh.prs[0] = row.clone();
+            app.set_group(generation, 0, Ok(fresh), Utc::now());
+        };
+        fetch(&mut app, &baseline);
+        let commented = PrSummary {
+            comments: baseline.comments + 1,
+            ..baseline.clone()
+        };
+        fetch(&mut app, &commented);
+        assert!(
+            !app.seen.is_new(&app.groups[0].prs[0]),
+            "the later own row still counts as yours"
+        );
+    }
+
+    #[test]
+    fn viewed_failures_invalidate_cached_files_and_restore_reopened_views() {
+        let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
+        let action = app.handle_key(key(KeyCode::Char('v')));
+        assert!(matches!(action, Some(Action::SetViewed { .. })));
+        app.viewed_write_started();
+        assert_eq!(app.pending_write_count(), 1);
+        app.handle_key(key(KeyCode::Char('h')));
+        app.set_viewed_result(
+            &pr,
+            "head999",
+            &["a.md".to_string()],
+            true,
+            Err("offline".to_string()),
+        );
+        assert_eq!(app.pending_write_count(), 0);
+        let detail = crate::model::tests::sample_detail();
+        let commits = Commits::of(&detail);
+        assert!(
+            app.cache.files(&pr, &commits).is_none(),
+            "a failed Viewed write drops the optimistic cache"
+        );
+    }
+
+    #[test]
+    fn mention_tab_does_not_cycle_the_verdict_while_the_directory_loads() {
+        let (mut app, pr) = files_tab(vec![]);
+        app.handle_key(key(KeyCode::Char('R')));
+        type_text(&mut app, "@al");
+        app.handle_key(key(KeyCode::Tab));
+        assert!(matches!(
+            &app.composer.as_ref().unwrap().kind,
+            ComposeKind::Review {
+                verdict: Verdict::Comment,
+                ..
+            }
+        ));
+        app.set_org_directory(&pr, Err("offline".to_string()));
+        app.handle_key(key(KeyCode::Tab));
+        assert!(matches!(
+            &app.composer.as_ref().unwrap().kind,
+            ComposeKind::Review {
+                verdict: Verdict::Comment,
+                ..
+            }
+        ));
+        app.set_org_directory(&pr, Ok(org_directory(&["alice"])));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.composer.as_ref().unwrap().editor.text, "@alice");
+    }
+
+    #[test]
+    fn obsolete_agent_lookup_results_do_not_open_a_menu() {
+        let (mut app, _) = files_tab(vec![]);
+        app.handle_key(key(KeyCode::Char('R')));
+        let first = app.begin_agent_lookup();
+        let second = app.begin_agent_lookup();
+        let values = handoff_values(None);
+        app.set_agent_targets(first, vec![], "old".to_string(), values.clone());
+        assert!(app.agent_menu.is_none());
+        app.set_agent_targets(second, vec![], "new".to_string(), values);
+        assert!(app.agent_menu.is_some());
+    }
+
+    #[test]
+    fn rendered_diff_cache_stays_bounded_across_resizes() {
+        let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
+        ready_repo(&mut app, &pr);
+        for width in 1..=80 {
+            view_mut(&mut app).diff_width = width;
+            let Some(job) = app.take_diff_request() else {
+                continue;
+            };
+            app.set_diff_result(
+                &pr,
+                job.key,
+                job.request,
+                crate::highlight::to_text(b"x\n", None),
+            );
+            assert!(view(&app).diffs.len() <= MAX_RENDERED_DIFFS);
+        }
+        assert!(view(&app).diffs.len() >= MAX_RENDERED_DIFFS - 1);
+    }
+
+    #[test]
+    fn removed_lines_use_the_merge_base_not_the_base_tip() {
+        let (mut app, pr) = files_tab(vec![file("b.md", ViewedState::Unviewed)]);
+        app.set_repo(
+            &pr,
+            Ok(LocalRepo {
+                dir: PathBuf::from("/clone"),
+                renames: HashMap::from([("b.md".to_string(), "old/b.md".to_string())]),
+                merge_base: "merge123".to_string(),
+            }),
+        );
+        let outline =
+            crate::syntax::outline("b.py", b"class A:\n    def old(self):\n        x = 1\n");
+        app.set_outline(&pr, "merge123".to_string(), "old/b.md".to_string(), outline);
+        view_mut(&mut app).line_mode = Some(LineMode {
+            path: "b.md".to_string(),
+            rows: Some(Ok(crate::line_diff::parse(
+                "@@ -1,3 +1,3 @@\n class A:\n-    def old(self):\n-        x = 1\n+    def new(self):\n+        x = 2\n",
+            ))),
+            cursor: 2,
+            anchor: None,
+            scroll: 0,
+        });
+        assert_eq!(view(&app).line_place().as_deref(), Some("A > old"));
+        let names = view(&app).line_names_request().expect("line names");
+        let Action::LineNames { commit, path, .. } = names else {
+            panic!("expected line names");
+        };
+        assert_eq!((commit.as_str(), path.as_str()), ("merge123", "old/b.md"));
+    }
+
+    #[test]
+    fn the_reviewer_menu_refuses_changes_when_pending_requests_are_truncated() {
+        let (mut app, pr) = files_tab(vec![]);
+        if let Some(Ok(detail)) = view_mut(&mut app).detail.as_mut() {
+            detail.review_requests_total = 25;
+        }
+        app.set_org_directory(&pr, Ok(org_directory(&[])));
+        app.handle_key(key(KeyCode::Char('R')));
+        app.handle_key(ctrl('r'));
+        assert!(app.reviewer_menu.as_ref().unwrap().incomplete);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(app.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(
+            app.reviewer_menu
+                .as_ref()
+                .unwrap()
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("only some")
+        );
+    }
+
+    #[test]
+    fn a_viewed_failure_after_reopening_restores_the_reopened_view() {
+        let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
+        let Some(Action::SetViewed { head_oid, .. }) = app.handle_key(key(KeyCode::Char('v')))
+        else {
+            panic!("v starts a Viewed write");
+        };
+        app.viewed_write_started();
+        app.handle_key(key(KeyCode::Char('h')));
+        app.handle_key(key(KeyCode::Enter));
+        app.set_detail(&pr, Ok(crate::model::tests::sample_detail()));
+        app.set_activity(&pr, Ok(crate::model::tests::sample_activity()));
+        app.handle_key(key(KeyCode::Char('4')));
+        assert!(
+            app.take_files_request().is_none(),
+            "files come from the cache"
+        );
+        assert_eq!(
+            view(&app).loaded_files().unwrap()[0].viewed,
+            ViewedState::Viewed,
+            "reopening shows the optimistic state from the cache"
+        );
+        app.set_viewed_result(
+            &pr,
+            &head_oid,
+            &["a.md".to_string()],
+            true,
+            Err("offline".to_string()),
+        );
+        assert_eq!(
+            view(&app).loaded_files().unwrap()[0].viewed,
+            ViewedState::Unviewed,
+            "the app-level tracker restores the reopened view"
+        );
+    }
+
+    #[test]
+    fn multiple_viewed_writes_keep_a_pending_count_until_all_return() {
+        let (mut app, pr) = files_tab(vec![
+            file("a.md", ViewedState::Unviewed),
+            file("b.md", ViewedState::Unviewed),
+        ]);
+        app.viewed_write_started();
+        app.viewed_write_started();
+        assert_eq!(app.pending_write_count(), 2);
+        app.set_viewed_result(&pr, "head999", &["a.md".to_string()], true, Ok(()));
+        assert_eq!(app.pending_write_count(), 1);
+        app.set_viewed_result(
+            &pr,
+            "head999",
+            &["b.md".to_string()],
+            true,
+            Err("offline".into()),
+        );
+        assert_eq!(app.pending_write_count(), 0);
+    }
+
+    #[test]
     fn a_saved_renderer_that_is_not_installed_gives_way_to_one_that_is() {
         let names: Vec<String> = ["word", "delta", "difftastic"].map(String::from).to_vec();
         let prefs = ViewPrefs {
@@ -8385,6 +10792,7 @@ mod tests {
             Ok(LocalRepo {
                 dir: dir.clone(),
                 renames: HashMap::new(),
+                merge_base: "base000".to_string(),
             }),
         );
         dir
@@ -8677,6 +11085,7 @@ mod tests {
         let clone = LocalRepo {
             dir: PathBuf::from("/clone"),
             renames: HashMap::new(),
+            merge_base: "base000".to_string(),
         };
         app.set_repo(&pr, Ok(clone));
         view_mut(&mut app).tree_view = false;
@@ -8706,21 +11115,26 @@ mod tests {
         newer.head_oid = "new".to_string();
         let mut older = crate::model::tests::sample_detail();
         older.head_oid = "old".to_string();
+        let mut new_activity = crate::model::tests::sample_activity();
+        new_activity.revision = newer.revision();
         app.set_loaded_detail(&pr, second, Ok(newer));
+        app.set_loaded_activity(&pr, second, Ok(new_activity));
         app.set_loaded_detail(&pr, first, Err("late and stale".to_string()));
         app.set_loaded_detail(&pr, first, Ok(older));
         let Some(Ok(shown)) = &view(&app).detail else {
             panic!("the newer detail stays");
         };
         assert_eq!(shown.head_oid, "new");
-        let activity = crate::model::tests::sample_activity();
         app.set_loaded_activity(&pr, first, Err("stale".to_string()));
         assert!(
             matches!(view(&app).activity, Some(Ok(_))),
             "stale activity dropped"
         );
-        app.set_loaded_activity(&pr, second, Ok(activity));
-        assert!(matches!(view(&app).activity, Some(Ok(_))));
+        assert!(view(&app).activity.as_ref().is_some_and(|result| {
+            result
+                .as_ref()
+                .is_ok_and(|activity| activity.revision.head_oid == "new")
+        }));
     }
 
     #[test]
@@ -8789,8 +11203,8 @@ mod tests {
         assert!(matches!(view(&app).repo, RepoState::Unknown));
         assert_eq!(view(&app).tab, Tab::Files);
         assert!(
-            matches!(view(&app).activity, Some(Ok(_))),
-            "the activity stays"
+            view(&app).activity.is_none(),
+            "activity from the old revision is dropped"
         );
         assert!(app.take_files_request().is_some());
     }
@@ -8804,28 +11218,30 @@ mod tests {
             add: vec!["L1".to_string()],
             remove: vec!["L2".to_string()],
         };
-        app.saving = labels.save_note();
-        app.set_written(&pr, Err("label not found".to_string()));
-        assert_eq!(app.reload_after_write.as_ref(), Some(&pr));
+        let id = app.begin_write(&labels).expect("label write id");
+        app.set_written(id, &pr, Err("label not found".to_string()));
+        assert!(app.reload_after_write.contains(&pr));
         assert_eq!(app.error.as_deref(), Some("label not found"));
         let reply = Action::ReplyToThread {
             pr: pr.clone(),
+            pull_request_id: "PR_node".to_string(),
             thread: "T1".to_string(),
             body: "ok".to_string(),
-            pending: false,
+            pending_review: None,
         };
-        app.reload_after_write = None;
-        app.saving = reply.save_note();
-        app.set_written(&pr, Err("offline".to_string()));
+        app.reload_after_write.clear();
+        let id = app.begin_write(&reply).expect("reply write id");
+        app.set_written(id, &pr, Err("offline".to_string()));
         assert!(
-            app.reload_after_write.is_none(),
-            "other writes keep the screen as it is"
+            app.reload_after_write.contains(&pr),
+            "a failed reply loads the PR to show where it went"
         );
     }
 
     #[test]
     fn select_lines_names_the_block_around_the_cursor_on_either_side() {
         let (mut app, pr) = files_tab(vec![file("app.py", ViewedState::Unviewed)]);
+        ready_repo(&mut app, &pr);
         let parse = |code: &str| crate::syntax::outline("app.py", code.as_bytes());
         let base = "class A:\n    def old(self):\n        x = 1\n";
         let head = "class A:\n    def new(self):\n        x = 2\n";
@@ -9151,19 +11567,26 @@ mod tests {
         );
         type_text(&mut app, "thanks");
         app.handle_key(ctrl('s'));
-        let pending = app.composer.as_ref().unwrap().pending_review.is_some();
+        let pending = app.composer.as_ref().unwrap().pending_review.clone();
         let Some(Action::ReplyToThread {
             pr: to,
+            pull_request_id,
             thread,
             body,
-            pending: joins,
+            pending_review: joins,
         }) = app.handle_key(key(KeyCode::Char('y')))
         else {
             panic!("y sends the reply");
         };
         assert_eq!(
-            (to, thread, body, joins),
-            (pr.clone(), "T2".to_string(), "thanks".to_string(), pending)
+            (to, pull_request_id, thread, body, joins),
+            (
+                pr.clone(),
+                "PR_node".to_string(),
+                "T2".to_string(),
+                "thanks".to_string(),
+                pending
+            )
         );
         app.composer = None;
         let Some(Action::ResolveThread {
@@ -9415,10 +11838,11 @@ mod tests {
         let (mut app, pr) = files_tab(vec![file("a.rs", ViewedState::Unviewed)]);
         let action = Action::DiscardReview {
             pr: pr.clone(),
-            pull_request_id: "PR_node".to_string(),
+            review_id: "PRR_1".to_string(),
+            expected: None,
         };
-        app.saving = action.save_note();
-        app.set_written(&pr, Ok(()));
+        let id = app.begin_write(&action).expect("discard write id");
+        app.set_written(id, &pr, Ok(()));
         assert_eq!(
             (app.saving, app.saved.as_deref()),
             (None, Some("pending review discarded"))
@@ -9441,29 +11865,34 @@ mod tests {
         type_text(&mut app, "ship it");
         app.handle_key(ctrl('s'));
         assert!(app.composer.as_ref().unwrap().confirming);
-        let action = app.handle_key(key(KeyCode::Char('y')));
-        let Some(Action::SubmitReview {
+        let Some(action) = app.handle_key(key(KeyCode::Char('y'))) else {
+            panic!("y sends the review");
+        };
+        let Action::SubmitReview {
             verdict,
             body,
             head_oid,
+            pending,
             ..
-        }) = action
+        } = &action
         else {
             panic!("y sends the review");
         };
-        assert_eq!((verdict, body.as_str()), (Verdict::Approve, "ship it"));
+        assert_eq!((*verdict, body.as_str()), (Verdict::Approve, "ship it"));
+        assert!(pending.is_none());
         assert_eq!(
             head_oid, "head999",
             "the review is pinned to the commit shown"
         );
-        app.set_written(&pr, Err("GitHub said no".to_string()));
+        let id = app.begin_write(&action).expect("review write id");
+        app.set_written(id, &pr, Err("GitHub said no".to_string()));
         let composer = app.composer.as_ref().expect("a failed send keeps the text");
         assert_eq!(composer.editor.text, "ship it");
-        app.set_written(&pr, Ok(()));
+        let id = app.begin_write(&action).expect("retry review write id");
+        app.set_written(id, &pr, Ok(()));
         assert!(app.composer.is_none());
-        assert_eq!(
-            app.reload_after_write,
-            Some(pr),
+        assert!(
+            app.reload_after_write.contains(&pr),
             "the PR loads again to show the review"
         );
     }
@@ -9960,8 +12389,11 @@ mod tests {
         let mut app = app_with(vec![group("A", &[7], false)]);
         app.list_state.select(Some(1));
         app.handle_key(key(KeyCode::Enter));
+        let pr = view(&app).pr.clone();
         assert!(app.take_files_request().is_none());
         app.handle_key(key(KeyCode::Char('4')));
+        assert!(app.take_files_request().is_none(), "waits for the detail");
+        app.set_detail(&pr, Ok(crate::model::tests::sample_detail()));
         assert!(app.take_files_request().is_some());
         app.handle_key(key(KeyCode::Char('1')));
         app.handle_key(key(KeyCode::Char('4')));
@@ -9970,8 +12402,10 @@ mod tests {
 
     #[test]
     fn reloading_on_the_files_tab_requests_the_list_again() {
-        let (mut app, _) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
+        let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
         app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.take_files_request().is_none(), "waits for the detail");
+        app.set_detail(&pr, Ok(crate::model::tests::sample_detail()));
         assert!(app.take_files_request().is_some());
     }
 
@@ -9982,6 +12416,7 @@ mod tests {
             Ok(LocalRepo {
                 dir: PathBuf::from("/clone"),
                 renames,
+                merge_base: "base000".to_string(),
             }),
         );
         let Screen::Detail(view) = &mut app.screen else {
@@ -10061,7 +12496,8 @@ mod tests {
             (
                 PromptKind::ConfirmDiscard {
                     pr: pr.clone(),
-                    pull_request_id: "PR_node".to_string(),
+                    review_id: "PRR_1".to_string(),
+                    expected: None,
                 },
                 "review not discarded: type y, then enter, to discard it; esc cancels",
             ),
@@ -10164,6 +12600,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('v')));
         app.set_viewed_result(
             &pr,
+            "head999",
             &["a.md".to_string()],
             true,
             Err("forbidden".to_string()),
@@ -10185,7 +12622,7 @@ mod tests {
         };
         let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Dismissed)]);
         press_v(&mut app);
-        app.set_viewed_result(&pr, &paths, true, Err("offline".to_string()));
+        app.set_viewed_result(&pr, "head999", &paths, true, Err("offline".to_string()));
         assert_eq!(
             state(&app),
             ViewedState::Dismissed,
@@ -10195,20 +12632,20 @@ mod tests {
         let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
         press_v(&mut app);
         press_v(&mut app);
-        app.set_viewed_result(&pr, &paths, true, Err("offline".to_string()));
+        app.set_viewed_result(&pr, "head999", &paths, true, Err("offline".to_string()));
         assert_eq!(
             state(&app),
             ViewedState::Unviewed,
             "the second write is still out"
         );
-        app.set_viewed_result(&pr, &paths, false, Err("offline".to_string()));
+        app.set_viewed_result(&pr, "head999", &paths, false, Err("offline".to_string()));
         assert_eq!(state(&app), ViewedState::Unviewed, "neither reached GitHub");
 
         let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
         press_v(&mut app);
         press_v(&mut app);
-        app.set_viewed_result(&pr, &paths, true, Ok(()));
-        app.set_viewed_result(&pr, &paths, false, Err("offline".to_string()));
+        app.set_viewed_result(&pr, "head999", &paths, true, Ok(()));
+        app.set_viewed_result(&pr, "head999", &paths, false, Err("offline".to_string()));
         assert_eq!(
             state(&app),
             ViewedState::Viewed,
@@ -10274,7 +12711,7 @@ mod tests {
         };
         use ViewedState::{Unviewed, Viewed};
         assert_eq!(viewed_states(&app), [Unviewed, Unviewed, Viewed]);
-        app.set_viewed_result(&pr, &paths, false, Err("forbidden".to_string()));
+        app.set_viewed_result(&pr, "head999", &paths, false, Err("forbidden".to_string()));
         assert_eq!(viewed_states(&app), [Viewed, Viewed, Viewed]);
         assert!(app.error.as_deref().unwrap().contains("2 files"));
     }

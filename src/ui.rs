@@ -11,7 +11,8 @@ use unicode_width::UnicodeWidthChar;
 use crate::app::{
     AgentMenu, App, Click, ClickTarget, ComposeKind, Composer, DetailView, DiffOutput,
     EditorChoice, EditorMenu, LabelMenu, LinksState, MergeItem, MergeMenu, MergePanel, OpenMenu,
-    Overlay, OverviewLayout, Prompt, PromptKind, RepoState, Row, SETTINGS, SaveNote, Screen, Tab,
+    Overlay, OverviewLayout, Prompt, PromptKind, RepoState, ReviewerMenu, ReviewerRow, Row,
+    SETTINGS, SaveNote, Screen, Tab,
 };
 use crate::editor::Editor;
 use crate::file_tree::FileRow;
@@ -22,7 +23,7 @@ use crate::markdown::Visual;
 use crate::model::{
     ChangedFile, CheckLine, CheckState, CheckSummary, CommitLine, Group, Label, Lifecycle,
     MergeMethod, MergeRequest, PrActivity, PrDetail, PrRef, PrSummary, RateLimit, ReviewState,
-    Reviewer, Side, SinceCounts, ThreadLine, Turn, Verdict, ViewedState,
+    Reviewer, ReviewerKind, Side, SinceCounts, ThreadLine, Turn, Verdict, ViewedState,
 };
 use crate::stack::{RepoStack, StackIndex};
 use crate::theme::{ON_STATE, PrState, Theme};
@@ -107,6 +108,9 @@ pub fn render(frame: &mut Frame, app: &mut App, theme: &Theme, now: DateTime<Utc
     }
     if let Some(composer) = &app.composer {
         render_composer(frame, composer, paint);
+    }
+    if let Some(menu) = &app.reviewer_menu {
+        render_reviewer_menu(frame, menu, paint);
     }
     if let Some(menu) = &app.agent_menu {
         render_agent_menu(frame, menu, paint);
@@ -211,7 +215,11 @@ fn render_composer(frame: &mut Frame, composer: &Composer, paint: Paint) {
         width,
         height,
     };
-    let footer = match (&composer.error, composer.sending, composer.confirming) {
+    let footer = match (
+        &composer.error,
+        composer.sending.is_some(),
+        composer.confirming,
+    ) {
         (Some(error), ..) => paint.span(format!(" {error}"), theme.danger),
         (None, true, _) => paint.span(" sending to GitHub...", theme.warning),
         (None, false, true) => paint.bold(format!(" {}", composer.confirm_text()), theme.warning),
@@ -221,6 +229,21 @@ fn render_composer(frame: &mut Frame, composer: &Composer, paint: Paint) {
         ),
         _ if matches!(composer.kind, ComposeKind::Handoff(_)) => paint.span(
             " ctrl+s picks the agent, tab completes, esc cancel, shift+arrows select, ctrl+c copy",
+            theme.muted,
+        ),
+        _ if composer.mention_loading => paint.span(
+            " loading organization members for @ mentions...",
+            theme.warning,
+        ),
+        _ if composer.at_mention() && composer.mention_error.is_some() => paint.span(
+            format!(
+                " @ mentions unavailable: {}",
+                composer.mention_error.as_deref().unwrap_or_default()
+            ),
+            theme.danger,
+        ),
+        _ if matches!(composer.kind, ComposeKind::Review { .. }) => paint.span(
+            " ctrl+s send, ctrl+r reviewers, tab verdict, esc cancel, ctrl+shift+a all, ctrl+c copy",
             theme.muted,
         ),
         _ => paint.span(
@@ -286,10 +309,16 @@ fn composer_header(composer: &Composer, paint: Paint) -> (String, Vec<Line<'stat
             choice.push(paint.span(note, theme.muted));
             let drafts = match drafts {
                 0 => {
-                    " no line comments; S in Files changed selects lines to comment on".to_string()
+                    " no line comments; S in Files changed selects lines to comment on; ctrl+r reviewers"
+                        .to_string()
                 }
-                1 => " 1 line comment from your pending review goes with it".to_string(),
-                count => format!(" {count} line comments from your pending review go with it"),
+                1 => {
+                    " 1 line comment from your pending review goes with it; ctrl+r reviewers"
+                        .to_string()
+                }
+                count => format!(
+                    " {count} line comments from your pending review go with it; ctrl+r reviewers"
+                ),
             };
             let header = vec![
                 Line::from(choice),
@@ -801,7 +830,7 @@ fn stack_meta(
 /// Until every open PR of the repo is in, the chain may miss a PR between two rows.
 fn link_status(app: &App, found: &RepoStack, paint: Paint) -> Option<Span<'static>> {
     match app.open_links.get(&found.repo) {
-        Some(LinksState::Loaded(_)) => None,
+        Some(LinksState::Loaded { .. }) => None,
         Some(LinksState::Failed) => {
             Some(paint.span("linked from the inbox only", paint.theme.warning))
         }
@@ -1383,6 +1412,10 @@ const KEY_LIST: &[(&str, &[(&str, &str)])] = &[
                 "review: Comment, Approve or Request changes, with your line comments",
             ),
             (
+                "R, then ctrl+r",
+                "reviewers: type filter, space ticks, enter applies; untick a pending request to drop it, tick a member or team to request it; ctrl+r re-requests a submitted reviewer, ctrl+d dismisses one with a message; esc goes back to the review box",
+            ),
+            (
                 "a",
                 "hand off to Claude Code or Codex: what you write, with the PR, lines and thread here",
             ),
@@ -1467,6 +1500,21 @@ const KEY_LIST: &[(&str, &[(&str, &str)])] = &[
     (
         "Search results, file view",
         &[("enter, esc", "open the file at the match, go back")],
+    ),
+    (
+        "Text boxes",
+        &[
+            (
+                "ctrl+s, y",
+                "ask to send, add, post or save, then y confirms; any other key goes back",
+            ),
+            (
+                "tab",
+                "complete an @mention, a diff word or path; in a review, switch Comment, Approve and Request changes",
+            ),
+            ("ctrl+c, ctrl+x, ctrl+shift+a", "copy, cut, select all"),
+            ("esc", "cancel; with text, press esc again to throw it away"),
+        ],
     ),
 ];
 
@@ -1887,7 +1935,10 @@ fn render_diff_pane(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let inner = title.draw_second(frame, inner);
-    view.diff_width = inner.width;
+    if view.diff_width != inner.width {
+        view.diff_width = inner.width;
+        view.width_changed_at = Some(std::time::Instant::now());
+    }
     view.diff_left = area.x;
     view.diff_height = inner.height;
 
@@ -2941,7 +2992,8 @@ fn find_note(view: &DetailView, paint: Paint) -> Vec<Piece> {
         .find_repo
         .as_ref()
         .map(|result| result.as_ref().map(Vec::len).map_err(|_| ()));
-    let place = match (view.find_file_place(), &view.find_files, view.tab) {
+    let file_place = view.find_file_place();
+    let place = match (file_place, &view.find_files, view.tab) {
         (_, _, tab) if tab != Tab::Files => format!("{here} in this commit"),
         (Some((None, 0)), _, _) => not_in_diff_note(repo, view.find_repo_capped),
         (Some((Some(at), files)), _, _) => format!("{here} in file {at} of {files}"),
@@ -2955,13 +3007,13 @@ fn find_note(view: &DetailView, paint: Paint) -> Vec<Piece> {
         (None, None, _) => format!("{here} in this file, looking in the others..."),
         (None, _, _) => format!("{here} in this file, other files not searched"),
     };
-    let short = match (view.find_file_place(), &fraction, view.tab) {
+    let short = match (file_place, &fraction, view.tab) {
         (Some((Some(at), files)), Some(fraction), Tab::Files) => {
             Some(format!("{fraction} in file {at}/{files}"))
         }
         _ => None,
     };
-    let repo = match (view.tab, view.find_file_place()) {
+    let repo = match (view.tab, file_place) {
         (_, Some((None, 0))) => String::new(),
         (Tab::Files, _) => repo_note(view),
         _ => String::new(),
@@ -4130,6 +4182,152 @@ fn render_label_menu(frame: &mut Frame, menu: &LabelMenu, paint: Paint) {
     frame.render_widget(Paragraph::new(lines).block(block), box_area);
 }
 
+/// The reviewer checklist: a filter line, then the PR's reviewers and the organization's
+/// members and teams. When ctrl+d is pressed, a dismissal message line takes the
+/// filter's place.
+fn render_reviewer_menu(frame: &mut Frame, menu: &ReviewerMenu, paint: Paint) {
+    let theme = paint.theme;
+    let area = frame.area();
+    let width = 74.min(area.width);
+    let height = (area.height * 3 / 5).max(8).min(area.height);
+    let box_area = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let mut lines = reviewer_menu_header(menu, paint);
+    let visible = usize::from(height.saturating_sub(2 + lines.len() as u16)).max(1);
+    let shown = menu.shown();
+    if shown.is_empty() && menu.dismiss.is_none() && !menu.loading && menu.directory_error.is_none()
+    {
+        let text = match menu.filter.is_empty() {
+            true => " no reviewers",
+            false => " no reviewer holds that text",
+        };
+        lines.push(Line::from(paint.span(text, theme.muted)));
+    }
+    let selected_submitted = shown
+        .get(menu.selected)
+        .is_some_and(|(_, row)| row.on_pr && !row.is_pending());
+    let first = (menu.selected + 1).saturating_sub(visible);
+    for (position, (row_index, row)) in shown.iter().enumerate().skip(first).take(visible) {
+        let ticked = menu.chosen.contains(row_index);
+        let line = reviewer_menu_row(row, ticked, paint);
+        lines.push(match position == menu.selected {
+            true => line.style(Style::new().bg(theme.selection)),
+            false => line,
+        });
+    }
+    let (title, hint, color) = match &menu.dismiss {
+        Some(dismiss) => (
+            format!(" Reviewers: dismiss {} ", dismiss.name),
+            " type the message, enter dismisses, esc goes back ",
+            theme.muted,
+        ),
+        None if menu.cancel_asked => (
+            " Reviewers ".to_string(),
+            " not applied: enter applies, esc drops them ",
+            theme.warning,
+        ),
+        None if selected_submitted => (
+            " Reviewers ".to_string(),
+            " ctrl+r re-request, ctrl+d dismiss, esc ",
+            theme.muted,
+        ),
+        None => (
+            " Reviewers ".to_string(),
+            " type filter, up/down, space ticks, enter applies, esc ",
+            theme.muted,
+        ),
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.heading))
+        .title(paint.bold(title, theme.heading))
+        .title_bottom(paint.span(hint, color))
+        .style(Style::new().bg(theme.background).fg(theme.foreground));
+    frame.render_widget(Clear, box_area);
+    frame.render_widget(Paragraph::new(lines).block(block), box_area);
+}
+
+/// The filter line or dismissal message, followed by any loading or note line.
+fn reviewer_menu_header(menu: &ReviewerMenu, paint: Paint) -> Vec<Line<'static>> {
+    let theme = paint.theme;
+    let mut lines = Vec::new();
+    if let Some(dismiss) = &menu.dismiss {
+        let (before, after) = dismiss
+            .message
+            .split_at(dismiss.cursor.byte(&dismiss.message));
+        lines.push(Line::from(vec![
+            paint.span(" message: ", theme.accent),
+            Span::from(before.to_string()),
+            paint.span("▏", theme.accent),
+            Span::from(after.to_string()),
+        ]));
+        if let Some(error) = &dismiss.error {
+            lines.push(Line::from(paint.span(format!(" {error}"), theme.danger)));
+        }
+        return lines;
+    }
+    let (before, after) = menu.filter.split_at(menu.filter_cursor.byte(&menu.filter));
+    lines.push(Line::from(vec![
+        paint.span("> ", theme.accent),
+        Span::from(before.to_string()),
+        paint.span("▏", theme.accent),
+        Span::from(after.to_string()),
+    ]));
+    if menu.loading {
+        lines.push(Line::from(
+            paint.span(" loading organization members and teams...", theme.warning),
+        ));
+    }
+    if let Some(error) = &menu.directory_error {
+        lines.push(Line::from(paint.span(format!(" {error}"), theme.danger)));
+    }
+    if let Some(note) = &menu.note {
+        lines.push(Line::from(paint.span(format!(" {note}"), theme.warning)));
+    } else if menu.incomplete {
+        lines.push(Line::from(paint.span(
+            " GitHub returned only some pending review requests",
+            theme.warning,
+        )));
+    }
+    lines
+}
+
+fn reviewer_menu_row(row: &ReviewerRow, ticked: bool, paint: Paint) -> Line<'static> {
+    let theme = paint.theme;
+    let tick = match (row.is_pending() || !row.on_pr, ticked) {
+        (false, _) => "    ",
+        (true, true) => "[x] ",
+        (true, false) => "[ ] ",
+    };
+    let (symbol, color) = match row.on_pr {
+        true => reviewer_symbol(&row.state, theme),
+        false => ("+", theme.accent),
+    };
+    let state = match (row.on_pr, row.kind) {
+        (true, _) => match row.state.as_str() {
+            "requested" => "  pending".to_string(),
+            state => format!("  {state}"),
+        },
+        (false, ReviewerKind::Team) => "  team".to_string(),
+        (false, _) => "  member".to_string(),
+    };
+    let mut note = state;
+    if row.code_owner {
+        note.push_str(", code owner");
+    }
+    Line::from(vec![
+        paint.span(format!(" {tick}"), theme.foreground),
+        paint.span(format!("{symbol} "), color),
+        paint.span(row.name.clone(), theme.foreground),
+        paint.span(note, theme.muted),
+    ])
+}
+
 /// The settings, each with its value; Enter edits the selected one.
 fn render_settings(frame: &mut Frame, app: &App, selected: usize, paint: Paint) {
     let theme = paint.theme;
@@ -5294,12 +5492,18 @@ mod tests {
                 state: "requested".into(),
                 code_owner: true,
                 team: None,
+                id: Some("T_DATA".into()),
+                kind: ReviewerKind::Team,
+                review_id: None,
             },
             Reviewer {
                 name: "joey".into(),
                 state: "commented".into(),
                 code_owner: false,
                 team: Some("Core".into()),
+                id: Some("U_joey".into()),
+                kind: ReviewerKind::User,
+                review_id: Some("R_joey".into()),
             },
         ];
         let lines = texts(&sidebar_lines(&detail, None, 30, paint));
@@ -5311,6 +5515,116 @@ mod tests {
             !lines.iter().any(|line| line == "Assignees"),
             "no one assigned, no section"
         );
+    }
+
+    #[test]
+    fn the_reviewer_menu_shows_candidates_and_a_dismissal_message() {
+        let theme = theme::by_name("dracula").unwrap();
+        let mut app = App::new();
+        app.reviewer_menu = Some(crate::app::ReviewerMenu {
+            pr: PrRef {
+                repo: "acme/app".into(),
+                number: 1,
+            },
+            pull_request_id: "PR_node".into(),
+            rows: vec![
+                ReviewerRow {
+                    name: "lead".into(),
+                    state: "requested".into(),
+                    code_owner: true,
+                    team: None,
+                    kind: ReviewerKind::User,
+                    id: Some("U_lead".into()),
+                    review_id: None,
+                    on_pr: true,
+                },
+                ReviewerRow {
+                    name: "peer".into(),
+                    state: "approved".into(),
+                    code_owner: false,
+                    team: None,
+                    kind: ReviewerKind::User,
+                    id: Some("U_peer".into()),
+                    review_id: Some("R_peer".into()),
+                    on_pr: true,
+                },
+                ReviewerRow {
+                    name: "alice".into(),
+                    state: String::new(),
+                    code_owner: false,
+                    team: None,
+                    kind: ReviewerKind::User,
+                    id: Some("U_alice".into()),
+                    review_id: None,
+                    on_pr: false,
+                },
+            ],
+            current: std::collections::HashSet::from([0]),
+            chosen: std::collections::HashSet::from([0]),
+            filter: String::new(),
+            filter_cursor: Default::default(),
+            selected: 1,
+            loading: false,
+            directory_error: None,
+            incomplete: false,
+            cancel_asked: false,
+            dismiss: None,
+            note: None,
+        });
+        let draw = |app: &mut App| {
+            let backend = ratatui::backend::TestBackend::new(100, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render(frame, app, &theme, Utc::now()))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..24)
+                .map(|row| {
+                    (0..100)
+                        .map(|column| buffer[(column, row)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let screen = draw(&mut app);
+        for text in [
+            "Reviewers",
+            "[x]",
+            "[ ]",
+            "lead",
+            "pending, code owner",
+            "peer",
+            "approved",
+            "alice",
+            "member",
+            "ctrl+r re-request, ctrl+d dismiss",
+        ] {
+            assert!(screen.contains(text), "{screen}");
+        }
+        let peer_line = screen
+            .lines()
+            .find(|line| line.contains("peer") && line.contains("approved"))
+            .expect("the submitted reviewer row");
+        assert!(
+            !peer_line.contains("[x]") && !peer_line.contains("[ ]"),
+            "submitted reviewers show no checkbox: {peer_line}"
+        );
+        app.reviewer_menu.as_mut().unwrap().dismiss = Some(crate::app::DismissInput {
+            review_id: "R_lead".into(),
+            name: "lead".into(),
+            message: "outdated".into(),
+            cursor: Default::default(),
+            error: Some("write a message for the dismissal".into()),
+        });
+        let screen = draw(&mut app);
+        for text in [
+            "Reviewers: dismiss lead",
+            "message: outdated",
+            "write a message for the dismissal",
+        ] {
+            assert!(screen.contains(text), "{screen}");
+        }
     }
 
     #[test]

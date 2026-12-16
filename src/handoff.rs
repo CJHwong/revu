@@ -3,10 +3,10 @@
 //! session of either, or the clipboard.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::HandoffTarget;
 use crate::model::{PrDetail, PrRef, ThreadLine};
@@ -388,12 +388,45 @@ fn runs_in_tree(root: u32, program: &str, processes: &HashMap<u32, (u32, String)
     })
 }
 
+/// Discovery commands are optional helpers. A stuck process gets a short timeout, then
+/// is killed, so opening the handoff menu never waits on a hung tmux or ps.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    command_output_with_timeout(program, args, DISCOVERY_TIMEOUT)
+}
+
+fn command_output_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let text = reader.join().ok()?;
+                return status.success().then_some(text);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
 }
 
 fn claude_panes(dir: &Path) -> Vec<Target> {
@@ -876,5 +909,19 @@ mod tests {
         };
         assert_eq!(session.label(), "Codex session, active 2h ago");
         assert_eq!(ago(0), "just now");
+    }
+
+    #[test]
+    fn discovery_commands_time_out_instead_of_blocking() {
+        assert_eq!(
+            command_output_with_timeout("sh", &["-c", "printf hi"], Duration::from_secs(1)),
+            Some("hi".to_string())
+        );
+        let started = Instant::now();
+        assert_eq!(
+            command_output_with_timeout("sh", &["-c", "sleep 5"], Duration::from_millis(80)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
