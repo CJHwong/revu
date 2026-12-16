@@ -422,7 +422,8 @@ fn command_output_with_timeout(program: &str, args: &[&str], timeout: Duration) 
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                // Do not wait for a grandchild that still holds the pipe open.
+                drop(reader);
                 return None;
             }
         }
