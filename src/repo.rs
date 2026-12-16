@@ -463,7 +463,6 @@ fn read_files(dir: &Path, commit: &str, paths: &[String]) -> Result<Vec<(String,
 }
 
 /// Parses one `git grep -n -z <commit>` record: `<commit>:<path>\0<line>\0<text>`.
-#[cfg(test)]
 pub fn parse_grep_record(record: &[u8], prefix: &str) -> Option<GrepHit> {
     let record = String::from_utf8_lossy(record);
     let mut fields = record.splitn(3, '\0');
@@ -480,16 +479,16 @@ pub fn parse_grep_record(record: &[u8], prefix: &str) -> Option<GrepHit> {
 }
 
 fn parse_grep_parts(path: &[u8], line: &[u8], text: &[u8], prefix: &str) -> Option<GrepHit> {
-    let path = std::str::from_utf8(path.strip_suffix(&[0])?).ok()?;
-    let line = std::str::from_utf8(line.strip_suffix(&[0])?).ok()?;
-    let path = path.strip_prefix(prefix)?;
-    let line = line.parse().ok()?;
-    let text = String::from_utf8_lossy(text.strip_suffix(b"\n").unwrap_or(text)).into_owned();
-    Some(GrepHit {
-        path: path.to_string(),
-        line,
-        text,
-    })
+    let path = path.strip_suffix(&[0])?;
+    let line = line.strip_suffix(&[0])?;
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let mut record = Vec::with_capacity(path.len() + line.len() + text.len() + 2);
+    record.extend_from_slice(path);
+    record.push(0);
+    record.extend_from_slice(line);
+    record.push(0);
+    record.extend_from_slice(text);
+    parse_grep_record(&record, prefix)
 }
 
 /// The file's full text at `commit`, for reading code the diff does not show.
