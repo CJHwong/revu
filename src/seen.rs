@@ -62,6 +62,29 @@ impl Seen {
     pub fn take_unsaved(&mut self) -> Marks {
         std::mem::take(&mut self.unsaved)
     }
+
+    /// Puts unsaved marks back after a failed save, so the next save tries again.
+    pub fn restore(&mut self, mut changes: Marks) {
+        changes.extend(std::mem::take(&mut self.unsaved));
+        self.unsaved = changes;
+    }
+
+    pub fn mark(&self, repo: &str, number: u64) -> Option<&Mark> {
+        self.marks.get(&format!("{repo}#{number}"))
+    }
+
+    pub fn record_mark(&mut self, pr: &PrSummary, head: &str, comments: u64) {
+        let mark = Mark {
+            head: head.to_string(),
+            comments,
+        };
+        let key = key(pr);
+        if self.marks.get(&key) == Some(&mark) {
+            return;
+        }
+        self.unsaved.insert(key.clone(), mark.clone());
+        self.marks.insert(key, mark);
+    }
 }
 
 pub fn path(config_path: &Path) -> PathBuf {
@@ -85,7 +108,7 @@ pub fn save(path: &Path, changes: Marks) -> Result<()> {
         "# Written by revu: each PR's head commit and comment count when you last left it.\n{}",
         serde_yaml::to_string(&marks)?
     );
-    fs::write(path, text).with_context(|| format!("write {}", path.display()))
+    crate::config::write_atomic(path, &text)
 }
 
 #[cfg(test)]
@@ -129,6 +152,16 @@ mod tests {
         assert!(seen.is_new(&pr("b", 1)), "a push");
         assert!(seen.is_new(&pr("a", 2)), "a comment");
         assert!(!seen.is_new(&pr("a", 0)), "a deleted comment");
+    }
+
+    #[test]
+    fn failed_saves_can_put_unsaved_marks_back() {
+        let mut seen = Seen::default();
+        seen.record(&pr("a", 1));
+        let changes = seen.take_unsaved();
+        assert!(seen.take_unsaved().is_empty());
+        seen.restore(changes);
+        assert!(!seen.take_unsaved().is_empty());
     }
 
     #[test]

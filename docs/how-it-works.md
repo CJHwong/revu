@@ -11,6 +11,7 @@ revu reads by default. It writes only when you press a key that asks it to:
 | Key | What it writes |
 |---|---|
 | `R` | A review: Comment, Approve or Request changes, with your pending line comments |
+| `R`, then `ctrl+r` | Applies reviewer request ticks, re-requests a submitted reviewer, or dismisses one with a message |
 | `S`, then `Enter` | A line comment in your pending review, which only you see until you submit it; on a line with a pending comment, an edit to it |
 | `S`, then `x` | Deletes your pending comment on the line |
 | `X` | Deletes your pending review and its line comments |
@@ -20,7 +21,7 @@ revu reads by default. It writes only when you press a key that asks it to:
 
 A merge names the head commit revu showed you. If someone pushed after that, GitHub refuses the merge with "Head branch was modified"; press `r` and look again. A review revu starts is pinned to that commit too, so an approval covers the code you read, not commits pushed since.
 
-GitHub keeps one pending review per person per pull request, so line comments you start in the browser and in revu land in the same review. revu asks GitHub for your pending review before each comment and each review it sends, because the review can change outside revu: GitHub deletes it with its last comment, and you may submit or discard it in the browser.
+GitHub keeps one pending review per person per pull request, so line comments you start in the browser and in revu land in the same review. revu asks GitHub for your pending review before each comment and each review it sends, because the review can change outside revu: GitHub deletes it with its last comment, and you may submit or discard it in the browser. A review submission and a reply compare that fresh pending review with the one you saw. If it was replaced, disappeared, gained or lost comments, or belongs to an older commit, revu stops and keeps your text. A discard deletes the exact review ID you confirmed, after checking the review's commit, body and comments still match. A reply explicitly targets your pending review when you confirmed it would join one, and revu checks the returned comment state before reporting success.
 
 ## Local clones
 
@@ -29,9 +30,9 @@ The diffs come from git, not from GitHub's API, so they need the pull request's 
 1. revu looks in each `workspace_dir` folder, in order, for the folder named after the repository.
 2. Then it looks inside each of them for any folder whose `origin` is that repository. Only folders directly inside are checked, not deeper ones.
 3. If there is none, it asks before cloning into the first folder, with `gh repo clone`.
-4. If the commits are missing, it fetches the pull request into `refs/revu/pr/<number>/` only, with `--no-write-fetch-head`.
+4. If the commits are missing, it fetches the pull request into `refs/revu/pr/<number>/` only, with `--no-write-fetch-head` and `--refmap=`. The empty refmap stops Git from updating tracking refs such as `origin/main`.
 
-revu never checks out a branch or touches your working tree, the index or `FETCH_HEAD`, so it is safe to run beside an editor or another tool in the same clone.
+revu never checks out a branch or touches your working tree, the index, `FETCH_HEAD` or tracking refs, so it is safe to run beside an editor or another tool in the same clone. Diffs use the merge base of the base and head commits, so removed lines read the old side from the commit the PR actually branched from, not the current base branch tip. Concrete file paths use literal Git pathspec rules, so names such as `[id].tsx` or `:(literal)z.txt` select only that file. Renderer commands also run with `GIT_LITERAL_PATHSPECS=1`.
 
 ## The inbox
 
@@ -69,6 +70,8 @@ Every `refresh_minutes`, 10 by default, revu fetches the inbox again. A backgrou
 
 A failed background fetch keeps the rows you have and tries again next time. It does not take the screen over when the network drops; the next fetch you start says so.
 
+A Viewed write that fails drops the cached file list for that PR, and revu restores the checkbox when that PR is still open. Leaving a PR before a write returns does not hide the failure from a later open. On quit, revu waits up to 5 seconds for queued and in-flight GitHub writes and shows how many remain; a second `Ctrl+C` exits at once without claiming they succeeded.
+
 ## Stacked pull requests
 
 A pull request sits on top of another when its base branch is the other one's head branch, in the same repository. A bottom pull request and every pull request on top of it, directly or through others, form a stack when there are two or more. Two pull requests can sit on the same one, so a stack can branch. revu links them by branch name only. A pull request from a fork never counts as the one below another.
@@ -89,7 +92,7 @@ The merge box says whether the pull request can merge, and counts failing and pe
 
 A review thread shows the last four lines of the diff it is on, ending at the commented line, as GitHub's conversation tab does. A removed line shows its old line number. The code comes in a second call after the comments show, since on a big pull request it can be larger than the whole conversation.
 
-The sidebar counts what others did since your last comment or review. If you have not commented, it counts everything since the pull request opened. It lists every reviewer with their state; a member who reviewed for a team sits under the team. Assignees, labels, the milestone and linked issues show only when set.
+The sidebar counts what others did since your last comment or review. If you have not commented, it counts everything since the pull request opened. It lists every reviewer with their state; a member who reviewed for a team sits under the team. Assignees, labels, the milestone and linked issues show only when set. If GitHub returns only part of the review threads, the merge box says how many were loaded and how many are missing instead of calling the partial set resolved.
 
 ## The API budget
 
@@ -97,7 +100,13 @@ The top line shows what is left of GitHub's API budget, such as `API 4676 left, 
 
 GitHub keeps more than one counter and reports them at random. revu shows the lowest one, and never lets the number jump back up before its reset time.
 
-The label menu loads a repository's labels once per pull request you open, not on every keystroke.
+The label menu loads every page of a repository's labels once per pull request you open, not on every keystroke.
+
+Lists GitHub returns in pages, such as changed files, review threads, thread comments, review requests, labels, assignees, latest reviews, commits and check contexts, follow every cursor. A missing or repeated cursor fails the load with an error instead of presenting a partial list. A push during file pagination fails the load so pages from two revisions are never combined. Review thread counts and truncation flags also come from GitHub's total count.
+
+Two workers render diffs and skip queued work for an older request of the same pull request, so rapid resizing and file changes do not pile up renderer processes. Two workers also handle repository search and image loading. One-shot jobs such as repository lookup, outlines, definitions, line names and pull request fetch work use a shared pool of eight workers. Discovery commands for coding agents have a 2 second timeout, and a late lookup result cannot open a different handoff menu.
+
+The first comment box for a repository's owner organization loads its members and teams once for the run, 100 per call, so `@` completes member logins and the reviewer menu offers them. Every later comment box in that organization reuses the list. A failed load is kept for the run, so restart revu to retry it. A repository owned by a user has no organization members or teams. If GitHub returns only some pending review requests, the reviewer menu refuses to replace the request set until you reload.
 
 To link stacks, revu fetches the open pull requests of a repository: 100 per call, with only their branches, titles and states. Each call costs 1 point, so a repository with 156 open pull requests costs 2, however deep its stacks are. revu asks once per inbox refresh, for each repository with an inbox row based on a branch other than the default one, and for the pull request you open. A background refresh asks again only when an inbox row of the repository comes, goes or moves to another base, or after 3 background refreshes, since a pull request outside the inbox can join a stack too. So a background refresh usually costs only its group searches. A repository with more than 1,000 open pull requests links only the newest 1,000.
 

@@ -476,6 +476,21 @@ fn thread_tally(context: &Context) -> Tally {
         }
     };
     let (total, unresolved) = (activity.threads_total, activity.threads_unresolved);
+    if activity.threads_cut {
+        let loaded = activity.threads_loaded;
+        let missing = total.saturating_sub(loaded);
+        let resolved = loaded.saturating_sub(unresolved);
+        let summary =
+            format!("{unresolved} unresolved in {loaded} loaded, {missing} more not loaded");
+        return Tally {
+            summary,
+            parts: vec![
+                (resolved, theme.success),
+                (unresolved, theme.muted),
+                (missing, theme.warning),
+            ],
+        };
+    }
     let summary = match (total, unresolved) {
         (0, _) => "no review threads".to_string(),
         (_, 0) => format!("all {total} resolved"),

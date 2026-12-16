@@ -194,6 +194,27 @@ pub struct CommitLine {
     pub checks: Option<CheckState>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewerKind {
+    User,
+    Team,
+    Bot,
+    Mannequin,
+    Other,
+}
+
+impl ReviewerKind {
+    fn from_typename(typename: Option<&str>) -> Self {
+        match typename {
+            Some("User") => ReviewerKind::User,
+            Some("Team" | "EnterpriseTeam") => ReviewerKind::Team,
+            Some("Bot") => ReviewerKind::Bot,
+            Some("Mannequin") => ReviewerKind::Mannequin,
+            _ => ReviewerKind::Other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reviewer {
     pub name: String,
@@ -203,6 +224,11 @@ pub struct Reviewer {
     pub code_owner: bool,
     /// The team this member reviewed for, as GitHub's sidebar nests them.
     pub team: Option<String>,
+    /// GraphQL node id of the user, bot, mannequin or team.
+    pub id: Option<String>,
+    pub kind: ReviewerKind,
+    /// Node id of the latest submitted review, when there is one.
+    pub review_id: Option<String>,
 }
 
 /// Check runs and statuses by outcome, as GitHub's merge box groups them. A cancelled,
@@ -302,9 +328,18 @@ pub struct Comment {
     pub mine: bool,
 }
 
+/// The base and head commits a GitHub response describes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Revision {
+    pub base_oid: String,
+    pub head_oid: String,
+}
+
 /// The slower half of a pull request, fetched next to `PrDetail`.
 #[derive(Debug, Clone)]
 pub struct PrActivity {
+    /// The commits this activity was fetched for.
+    pub revision: Revision,
     /// Failing checks first, then pending, then passing.
     pub checks: Vec<CheckLine>,
     /// Oldest first, like GitHub's Commits tab. At most 100.
@@ -315,12 +350,29 @@ pub struct PrActivity {
     /// GitHub returned its limit of timeline items, so older ones are missing.
     pub timeline_cut: bool,
     pub threads_total: u64,
+    pub threads_loaded: u64,
     pub threads_unresolved: u64,
+    /// GitHub returned only some review threads; the unresolved count is partial.
+    pub threads_cut: bool,
     pub since: SinceCounts,
     /// Your pending review on GitHub, which line comments collect into until you submit.
     pub pending_review: Option<String>,
+    /// The pending review's state when GitHub returned it with this activity.
+    pub pending_review_state: Option<PendingReviewSnapshot>,
     /// The line comments in your pending review. Only you see them.
     pub drafts: Vec<Draft>,
+}
+
+/// What the pending review looked like when the activity loaded. Submissions and replies
+/// compare this snapshot with GitHub's answer, so a changed review is never replaced
+/// silently.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PendingReviewSnapshot {
+    pub id: String,
+    pub commit_oid: Option<String>,
+    pub body: String,
+    pub comment_ids: Vec<String>,
+    pub comment_count: u64,
 }
 
 /// A comment in your pending review: a new line comment, or a reply to a thread.
@@ -464,6 +516,15 @@ pub struct AutoMerge {
     pub by: Option<String>,
 }
 
+impl PrDetail {
+    pub fn revision(&self) -> Revision {
+        Revision {
+            base_oid: self.base_oid.clone(),
+            head_oid: self.head_oid.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PrDetail {
     /// GraphQL node id, which the viewed-file mutations take.
@@ -481,6 +542,8 @@ pub struct PrDetail {
     pub labels: Vec<Label>,
     pub assignees: Vec<String>,
     pub reviewers: Vec<Reviewer>,
+    /// How many pending review requests GitHub reported, including any not loaded.
+    pub review_requests_total: u64,
     pub commit_count: u64,
     /// GitHub's mergeStateStatus: CLEAN, UNSTABLE, BLOCKED, DIRTY, BEHIND, DRAFT, ...
     pub merge_state: String,
@@ -512,6 +575,10 @@ pub enum Lifecycle {
 #[derive(Deserialize)]
 struct Login {
     login: String,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(rename = "__typename", default)]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -719,7 +786,7 @@ struct RawDetail {
     created_at: DateTime<Utc>,
     labels: Nodes<RawLabel>,
     assignees: Nodes<Login>,
-    review_requests: Nodes<RawRequest>,
+    review_requests: RawReviewRequests,
     latest_reviews: Option<Nodes<RawLatestReview>>,
     milestone: Option<RawTitle>,
     closing_issues_references: Option<Nodes<RawIssue>>,
@@ -764,6 +831,8 @@ struct RawTitle {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawLatestReview {
+    #[serde(default)]
+    id: Option<String>,
     author: Option<Login>,
     state: String,
     on_behalf_of: Nodes<Name>,
@@ -798,12 +867,45 @@ struct RawLabel {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawActivity {
+    #[serde(default)]
+    base_ref_oid: String,
+    #[serde(default)]
+    head_ref_oid: String,
     commits: Nodes<CommitNode>,
     commit_list: RawCommitList,
     timeline_items: Nodes<RawTimelineItem>,
-    review_threads: Nodes<RawThread>,
+    review_threads: RawThreads,
     events: Option<Nodes<RawEvent>>,
-    pending_reviews: Option<Nodes<RawId>>,
+    pending_reviews: Option<Nodes<RawPendingReview>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawThreads {
+    #[serde(default)]
+    total_count: Option<u64>,
+    page_info: Option<RawPageInfo>,
+    #[serde(default)]
+    nodes: Vec<RawThread>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPendingReview {
+    id: String,
+    commit: Option<RawOid>,
+    #[serde(default)]
+    body: String,
+    comments: Option<RawPendingComments>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPendingComments {
+    #[serde(default)]
+    total_count: u64,
+    #[serde(default)]
+    nodes: Vec<RawId>,
 }
 
 #[derive(Deserialize)]
@@ -848,12 +950,22 @@ struct RawThread {
     original_start_line: Option<u64>,
     #[serde(default)]
     diff_side: Option<String>,
-    comments: Nodes<RawThreadComment>,
+    comments: RawThreadComments,
+}
+
+#[derive(Deserialize)]
+struct RawThreadComments {
+    #[serde(default)]
+    nodes: Vec<RawThreadComment>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawHunks {
+    #[serde(default)]
+    base_ref_oid: String,
+    #[serde(default)]
+    head_ref_oid: String,
     review_threads: Nodes<RawHunkThread>,
 }
 
@@ -870,12 +982,18 @@ struct RawHunk {
     diff_hunk: String,
 }
 
+/// The diff hunks for each thread, and the commits they were fetched for.
+pub struct PrHunks {
+    pub revision: Revision,
+    pub hunks: HashMap<String, Vec<HunkLine>>,
+}
+
 /// `pull_request` is `data.repository.pullRequest` from the hunks query: each thread's
 /// code by thread ID. A thread without a hunk is left out.
-pub fn parse_hunks(pull_request: &Value) -> Result<HashMap<String, Vec<HunkLine>>> {
+pub fn parse_hunks(pull_request: &Value) -> Result<PrHunks> {
     let raw: RawHunks =
         serde_json::from_value(pull_request.clone()).context("parse review thread hunks")?;
-    Ok(raw
+    let hunks = raw
         .review_threads
         .nodes
         .into_iter()
@@ -883,7 +1001,14 @@ pub fn parse_hunks(pull_request: &Value) -> Result<HashMap<String, Vec<HunkLine>
             let hunk = thread.comments.nodes.into_iter().next()?.diff_hunk;
             Some((thread.id, hunk_tail(&hunk, THREAD_CODE_LINES)))
         })
-        .collect())
+        .collect();
+    Ok(PrHunks {
+        revision: Revision {
+            base_oid: raw.base_ref_oid,
+            head_oid: raw.head_ref_oid,
+        },
+        hunks,
+    })
 }
 
 impl PrActivity {
@@ -954,9 +1079,22 @@ struct RawRequest {
     requested_reviewer: Option<RawReviewer>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReviewRequests {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    nodes: Vec<RawRequest>,
+}
+
 /// A user, bot or mannequin carries `login`; a team carries `name`.
 #[derive(Deserialize)]
 struct RawReviewer {
+    #[serde(rename = "__typename", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
     login: Option<String>,
     name: Option<String>,
 }
@@ -964,6 +1102,8 @@ struct RawReviewer {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawReview {
+    #[serde(default)]
+    id: Option<String>,
     author: Option<Login>,
     state: String,
     #[serde(default)]
@@ -1009,10 +1149,13 @@ struct RawFile {
 pub fn parse_files_page(files: &Value) -> Result<FilesPage> {
     let raw: RawFiles = serde_json::from_value(files.clone()).context("parse changed files")?;
     let total = raw.total_count;
-    let next_cursor = raw
-        .page_info
-        .end_cursor
-        .filter(|_| raw.page_info.has_next_page);
+    let next_cursor = match (raw.page_info.has_next_page, raw.page_info.end_cursor) {
+        (false, _) => None,
+        (true, Some(cursor)) => Some(cursor),
+        (true, None) => {
+            anyhow::bail!("GitHub returned no cursor for the next page of changed files")
+        }
+    };
     let files = raw
         .nodes
         .into_iter()
@@ -1052,8 +1195,12 @@ pub fn parse_detail(pull_request: &Value) -> Result<PrDetail> {
     let raw: RawDetail =
         serde_json::from_value(pull_request.clone()).context("parse pull request")?;
     let merge = merge_options(&raw);
+    let review_requests_total = raw
+        .review_requests
+        .total_count
+        .unwrap_or(raw.review_requests.nodes.len() as u64);
     let reviewers = reviewers_from(
-        &raw.review_requests,
+        &raw.review_requests.nodes,
         &raw.row.latest_opinionated_reviews,
         raw.latest_reviews.as_ref(),
     );
@@ -1111,6 +1258,7 @@ pub fn parse_detail(pull_request: &Value) -> Result<PrDetail> {
             .map(|user| user.login)
             .collect(),
         reviewers,
+        review_requests_total,
     })
 }
 
@@ -1157,17 +1305,34 @@ pub fn parse_activity(pull_request: &Value) -> Result<PrActivity> {
     let raw: RawActivity =
         serde_json::from_value(pull_request.clone()).context("parse pull request activity")?;
     let since = since_counts(&raw);
+    let threads_cut = raw
+        .review_threads
+        .page_info
+        .as_ref()
+        .is_some_and(|info| info.has_next_page)
+        || raw
+            .review_threads
+            .total_count
+            .is_some_and(|total| total > raw.review_threads.nodes.len() as u64);
+    let raw_total = raw
+        .review_threads
+        .total_count
+        .unwrap_or(raw.review_threads.nodes.len() as u64);
     let (pending, threads): (Vec<RawThread>, Vec<RawThread>) = raw
         .review_threads
         .nodes
         .into_iter()
         .partition(RawThread::is_pending);
-    let threads_total = threads.len() as u64;
+    let threads_loaded = threads.len() as u64;
+    let threads_total = raw_total.saturating_sub(pending.len() as u64);
     let threads_unresolved = threads.iter().filter(|thread| !thread.is_resolved).count() as u64;
-    let pending_review = raw
+    let pending_review_state = raw
         .pending_reviews
         .and_then(|reviews| reviews.nodes.into_iter().next())
-        .map(|review| review.id);
+        .map(pending_snapshot);
+    let pending_review = pending_review_state
+        .as_ref()
+        .map(|review| review.id.clone());
     let drafts = pending
         .iter()
         .chain(&threads)
@@ -1180,16 +1345,44 @@ pub fn parse_activity(pull_request: &Value) -> Result<PrActivity> {
         .map(|node| commit_line(node.commit))
         .collect();
     Ok(PrActivity {
+        revision: Revision {
+            base_oid: raw.base_ref_oid,
+            head_oid: raw.head_ref_oid,
+        },
         pending_review,
+        pending_review_state,
         drafts,
         threads_total,
+        threads_loaded,
         threads_unresolved,
+        threads_cut,
         since,
         checks: check_lines(latest_rollup(&raw.commits)),
         commits,
         timeline_cut: raw.timeline_items.nodes.len() >= TIMELINE_LIMIT,
         timeline: timeline_from(raw.timeline_items.nodes, threads),
     })
+}
+
+fn pending_snapshot(review: RawPendingReview) -> PendingReviewSnapshot {
+    let (comment_ids, comment_count) = match review.comments {
+        Some(comments) => {
+            let count = match comments.total_count {
+                0 if !comments.nodes.is_empty() => comments.nodes.len() as u64,
+                count => count,
+            };
+            let ids = comments.nodes.into_iter().map(|node| node.id).collect();
+            (ids, count)
+        }
+        None => (Vec::new(), 0),
+    };
+    PendingReviewSnapshot {
+        id: review.id,
+        commit_oid: review.commit.map(|commit| commit.oid),
+        body: review.body,
+        comment_ids,
+        comment_count,
+    }
 }
 
 /// The thread's comments in your pending review. A thread on a line no longer in the
@@ -1545,24 +1738,11 @@ fn check_run_state(status: &str, conclusion: Option<&str>) -> CheckState {
 /// outranks a later plain comment, as on GitHub; `latest` adds plain comment reviews and
 /// the team a member reviewed for.
 fn reviewers_from(
-    requests: &Nodes<RawRequest>,
+    requests: &[RawRequest],
     opinionated: &Nodes<RawReview>,
     latest: Option<&Nodes<RawLatestReview>>,
 ) -> Vec<Reviewer> {
-    let mut reviewers: Vec<Reviewer> = requests
-        .nodes
-        .iter()
-        .filter_map(|request| {
-            let reviewer = request.requested_reviewer.as_ref()?;
-            let name = reviewer.login.clone().or_else(|| reviewer.name.clone())?;
-            Some(Reviewer {
-                name,
-                state: "requested".to_string(),
-                code_owner: request.as_code_owner,
-                team: None,
-            })
-        })
-        .collect();
+    let mut reviewers: Vec<Reviewer> = requests.iter().filter_map(pending_reviewer).collect();
     let opinion_of = |name: &str| {
         let review = opinionated
             .nodes
@@ -1576,30 +1756,68 @@ fn reviewers_from(
         if reviewers.iter().any(|existing| existing.name == name) {
             continue;
         }
-        reviewers.push(Reviewer {
-            name: name.to_string(),
-            state: opinion_of(name).unwrap_or_else(|| humanize(&review.state)),
-            code_owner: false,
-            team: review
-                .on_behalf_of
-                .nodes
-                .first()
-                .map(|team| team.name.clone()),
-        });
+        reviewers.push(latest_reviewer(review, opinion_of(name)));
     }
     for review in &opinionated.nodes {
         let name = review_author(&review.author);
         if reviewers.iter().any(|existing| existing.name == name) {
             continue;
         }
-        reviewers.push(Reviewer {
-            name: name.to_string(),
-            state: humanize(&review.state),
-            code_owner: false,
-            team: None,
-        });
+        reviewers.push(opinionated_reviewer(review));
     }
     reviewers
+}
+
+fn pending_reviewer(request: &RawRequest) -> Option<Reviewer> {
+    let reviewer = request.requested_reviewer.as_ref()?;
+    let name = reviewer.login.clone().or_else(|| reviewer.name.clone())?;
+    Some(Reviewer {
+        name,
+        state: "requested".to_string(),
+        code_owner: request.as_code_owner,
+        team: None,
+        id: reviewer.id.clone(),
+        kind: ReviewerKind::from_typename(reviewer.kind.as_deref()),
+        review_id: None,
+    })
+}
+
+fn latest_reviewer(review: &RawLatestReview, opinion: Option<String>) -> Reviewer {
+    let name = review_author(&review.author);
+    Reviewer {
+        name: name.to_string(),
+        state: opinion.unwrap_or_else(|| humanize(&review.state)),
+        code_owner: false,
+        team: review
+            .on_behalf_of
+            .nodes
+            .first()
+            .map(|team| team.name.clone()),
+        id: author_id(&review.author),
+        kind: author_kind(&review.author),
+        review_id: review.id.clone(),
+    }
+}
+
+fn opinionated_reviewer(review: &RawReview) -> Reviewer {
+    let name = review_author(&review.author);
+    Reviewer {
+        name: name.to_string(),
+        state: humanize(&review.state),
+        code_owner: false,
+        team: None,
+        id: author_id(&review.author),
+        kind: author_kind(&review.author),
+        review_id: review.id.clone(),
+    }
+}
+
+fn author_id(author: &Option<Login>) -> Option<String> {
+    author.as_ref().and_then(|user| user.id.clone())
+}
+
+fn author_kind(author: &Option<Login>) -> ReviewerKind {
+    ReviewerKind::from_typename(author.as_ref().and_then(|user| user.kind.as_deref()))
 }
 
 fn review_author(author: &Option<Login>) -> &str {
@@ -1823,7 +2041,7 @@ pub mod tests {
             code(&activity, "b.md").is_empty(),
             "the threads load without code"
         );
-        activity.set_code(&parse_hunks(&hunks_fixture()).unwrap());
+        activity.set_code(&parse_hunks(&hunks_fixture()).unwrap().hunks);
         let open = code(&activity, "b.md");
         assert_eq!(open.len(), 4);
         assert_eq!(open.last().map(|line| line.text.as_str()), Some("twelve"));
@@ -2016,13 +2234,13 @@ pub mod tests {
 
     pub fn sample_activity() -> PrActivity {
         let mut activity = parse_activity(&activity_fixture()).unwrap();
-        activity.set_code(&parse_hunks(&hunks_fixture()).unwrap());
+        activity.set_code(&parse_hunks(&hunks_fixture()).unwrap().hunks);
         activity
     }
 
     /// The hunks query's answer for the threads in `activity_fixture`. T1 has no hunk.
     fn hunks_fixture() -> Value {
-        json!({ "reviewThreads": { "nodes": [
+        json!({ "baseRefOid": "base000", "headRefOid": "head999", "reviewThreads": { "nodes": [
             { "id": "T1", "comments": { "nodes": [] } },
             { "id": "T2", "comments": { "nodes": [{ "diffHunk":
                 "@@ -8,5 +8,6 @@ intro\n eight\n nine\n-old ten\n+new ten\n+new eleven\n twelve" }] } },
@@ -2088,12 +2306,12 @@ pub mod tests {
             "labels": { "nodes": [{ "name": "created-by-skill", "color": "0e8a16" }] },
             "assignees": { "nodes": [{ "login": "lead" }] },
             "reviewRequests": { "nodes": [
-                { "requestedReviewer": { "login": "lead" } },
-                { "requestedReviewer": { "name": "backend" } },
+                { "requestedReviewer": { "__typename": "User", "id": "U_lead", "login": "lead" } },
+                { "requestedReviewer": { "__typename": "Team", "id": "T_backend", "name": "backend" } },
             ]},
             "latestOpinionatedReviews": { "nodes": [
-                { "author": { "login": "lead" }, "state": "CHANGES_REQUESTED" },
-                { "author": { "login": "peer" }, "state": "APPROVED" },
+                { "id": "R_lead", "author": { "__typename": "User", "id": "U_lead", "login": "lead" }, "state": "CHANGES_REQUESTED" },
+                { "id": "R_peer", "author": { "__typename": "User", "id": "U_peer", "login": "peer" }, "state": "APPROVED" },
             ]},
         });
         for (key, value) in extra.as_object().unwrap() {
@@ -2104,6 +2322,8 @@ pub mod tests {
 
     pub fn activity_fixture() -> Value {
         json!({
+            "baseRefOid": "base000",
+            "headRefOid": "head999",
             "commits": { "nodes": [{ "commit": { "statusCheckRollup": {
                 "state": "PENDING",
                 "contexts": {
@@ -2316,7 +2536,10 @@ pub mod tests {
             .as_array_mut()
             .unwrap()
             .push(reply);
-        activity["pendingReviews"] = json!({ "nodes": [{ "id": "P1" }] });
+        activity["pendingReviews"] = json!({ "nodes": [{
+            "id": "P1", "commit": { "oid": "head999" }, "body": "draft body",
+            "comments": { "totalCount": 2, "nodes": [{ "id": "C1" }, { "id": "C2" }] }
+        }] });
         let parsed = parse_activity(&activity).unwrap();
         assert_eq!(
             (parsed.threads_total, parsed.threads_unresolved),
@@ -2324,6 +2547,16 @@ pub mod tests {
             "drafts are not counted"
         );
         assert_eq!(parsed.pending_review.as_deref(), Some("P1"));
+        assert_eq!(
+            parsed.pending_review_state,
+            Some(PendingReviewSnapshot {
+                id: "P1".to_string(),
+                commit_oid: Some("head999".to_string()),
+                body: "draft body".to_string(),
+                comment_ids: vec!["C1".to_string(), "C2".to_string()],
+                comment_count: 2,
+            })
+        );
         assert_eq!(
             parsed.drafts,
             [
@@ -2403,6 +2636,31 @@ pub mod tests {
         assert_eq!(detail.labels[0].color, "0e8a16");
         assert_eq!(detail.commit_count, 2);
         assert_eq!(detail.summary.checks.map(|checks| checks.total), Some(3));
+    }
+
+    #[test]
+    fn reviewers_keep_the_ids_kinds_and_review_ids_for_writes() {
+        let detail = sample_detail();
+        let rows: Vec<_> = detail
+            .reviewers
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.id.as_deref(),
+                    r.kind,
+                    r.review_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("lead", Some("U_lead"), ReviewerKind::User, None),
+                ("backend", Some("T_backend"), ReviewerKind::Team, None),
+                ("peer", Some("U_peer"), ReviewerKind::User, Some("R_peer")),
+            ]
+        );
     }
 
     #[test]
@@ -2523,5 +2781,28 @@ pub mod tests {
         let files =
             json!({ "pageInfo": { "hasNextPage": false, "endCursor": "CUR" }, "nodes": [] });
         assert!(parse_files_page(&files).unwrap().next_cursor.is_none());
+        let missing =
+            json!({ "pageInfo": { "hasNextPage": true, "endCursor": null }, "nodes": [] });
+        assert!(parse_files_page(&missing).is_err());
+    }
+
+    #[test]
+    fn activity_reports_truncated_threads_and_review_request_totals() {
+        let mut activity = activity_fixture();
+        activity["reviewThreads"]["totalCount"] = json!(101);
+        activity["reviewThreads"]["pageInfo"] = json!({ "hasNextPage": true });
+        let parsed = parse_activity(&activity).unwrap();
+        assert!(parsed.threads_cut);
+        assert_eq!(parsed.threads_total, 101);
+        assert_eq!(parsed.threads_loaded, 2);
+
+        let mut detail = detail_fixture();
+        detail["reviewRequests"] = json!({
+            "totalCount": 25,
+            "nodes": [{ "requestedReviewer": { "__typename": "User", "id": "U1", "login": "a" } }]
+        });
+        let parsed = parse_detail(&detail).unwrap();
+        assert_eq!(parsed.review_requests_total, 25);
+        assert!(parsed.reviewers.iter().any(|reviewer| reviewer.name == "a"));
     }
 }

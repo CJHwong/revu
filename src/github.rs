@@ -3,16 +3,16 @@
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::process::Command;
 use std::sync::Mutex;
 
 use crate::config::GroupConfig;
 use crate::model::{
-    self, ChangedFile, Group, HunkLine, MergeRequest, PrActivity, PrDetail, RateLimit, Side,
-    TIMELINE_LIMIT, Verdict,
+    self, ChangedFile, Group, MergeRequest, PendingReviewSnapshot, PrActivity, PrDetail, RateLimit,
+    ReviewerKind, Side, TIMELINE_LIMIT, Verdict,
 };
-use crate::stack::{self, Link};
+use crate::stack::{self};
 
 /// The GraphQL budgets the responses reported, one per reset time. GitHub reports two
 /// counters with different reset times for one token, picking one per response, so
@@ -49,7 +49,7 @@ const PAGE_SIZE: u32 = 100;
 const ROW_FIELDS: &str = "number title url isDraft updatedAt reviewDecision totalCommentsCount \
     additions deletions changedFiles headRefOid baseRefName headRefName isCrossRepository viewerDidAuthor mergeable mergeStateStatus \
     viewerLatestReview { state commit { oid } } \
-    latestOpinionatedReviews(first: 20) { nodes { author { login } state viewerDidAuthor commit { oid } } } \
+    latestOpinionatedReviews(first: 20) { nodes { id author { __typename login ... on User { id } ... on Bot { id } ... on Mannequin { id } ... on EnterpriseUserAccount { id } } state viewerDidAuthor commit { oid } } } \
     viewerLatestReviewRequest { requestedReviewer { __typename } } author { login } repository { nameWithOwner defaultBranchRef { name } }";
 
 const ROLLUP_COUNTS: &str = "totalCount \
@@ -83,16 +83,18 @@ const PR_VARIABLES: &str = "$owner: String!, $name: String!, $number: Int!";
 /// The header, description and sidebar: what the Overview shows first.
 pub fn detail_document() -> String {
     format!(
-        "query({PR_VARIABLES}) {{ \
+        "query($owner: String!, $name: String!, $number: Int!, $labelsCursor: String,          $assigneesCursor: String, $requestsCursor: String, $reviewsCursor: String) {{ \
          repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ \
          {ROW_FIELDS} id baseRefOid body createdAt \
          commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 0) {{ {ROLLUP_COUNTS} }} }} }} }} }} \
          commitCount: commits {{ totalCount }} \
-         labels(first: 20) {{ nodes {{ name color }} }} \
-         assignees(first: 10) {{ nodes {{ login }} }} \
-         reviewRequests(first: 20) {{ nodes {{ asCodeOwner requestedReviewer {{ \
-           ... on User {{ login }} ... on Bot {{ login }} ... on Mannequin {{ login }} ... on Team {{ name }} }} }} }} \
-         latestReviews(first: 30) {{ nodes {{ author {{ login }} state onBehalfOf(first: 5) {{ nodes {{ name }} }} }} }} \
+         labels(first: 100, after: $labelsCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ name color }} }} \
+         assignees(first: 100, after: $assigneesCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ login }} }} \
+         reviewRequests(first: 100, after: $requestsCursor) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ asCodeOwner requestedReviewer {{ __typename \
+           ... on User {{ id login }} ... on Bot {{ id login }} ... on Mannequin {{ id login }} ... on Team {{ id name }} }} }} }} \
+         latestReviews(first: 100, after: $reviewsCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ id author {{ __typename login \
+           ... on User {{ id }} ... on Bot {{ id }} ... on Mannequin {{ id }} ... on EnterpriseUserAccount {{ id }} }} \
+           state onBehalfOf(first: 5) {{ nodes {{ name }} }} }} }} \
          milestone {{ title }} state mergedAt closedAt mergedBy {{ login }} \
          closingIssuesReferences(first: 10) {{ nodes {{ number title url }} }} \
          viewerCanMergeAsAdmin viewerCanEnableAutoMerge viewerCanDisableAutoMerge viewerCanUpdate \
@@ -106,14 +108,15 @@ pub fn detail_document() -> String {
 /// Checks, commits and the conversation, fetched at the same time as the detail.
 pub fn activity_document() -> String {
     format!(
-        "query({PR_VARIABLES}) {{ \
+        "query({PR_VARIABLES}, $threadsCursor: String, $commitsCursor: String, $checksCursor: String) {{ \
          repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ \
-         commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 100) {{ {ROLLUP_COUNTS} \
+         baseRefOid headRefOid \
+         commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 100, after: $checksCursor) {{ totalCount pageInfo {{ hasNextPage endCursor }} {ROLLUP_COUNTS} \
            nodes {{ __typename \
              ... on CheckRun {{ name conclusion status detailsUrl startedAt completedAt \
                checkSuite {{ workflowRun {{ workflow {{ name }} }} }} }} \
              ... on StatusContext {{ context state targetUrl createdAt }} }} }} }} }} }} }} \
-         commitList: commits(first: 100) {{ nodes {{ commit {{ \
+         commitList: commits(first: 100, after: $commitsCursor) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ commit {{ \
            oid message authoredDate committedDate url author {{ name user {{ login }} }} \
            statusCheckRollup {{ state }} }} }} }} \
          timelineItems(last: {TIMELINE_LIMIT}, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW]) {{ nodes {{ __typename \
@@ -122,9 +125,10 @@ pub fn activity_document() -> String {
          events: timelineItems(last: {TIMELINE_LIMIT}, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, BASE_REF_FORCE_PUSHED_EVENT, REVIEW_REQUESTED_EVENT]) {{ nodes {{ __typename \
            ... on HeadRefForcePushedEvent {{ createdAt }} ... on BaseRefChangedEvent {{ createdAt }} \
            ... on BaseRefForcePushedEvent {{ createdAt }} ... on ReviewRequestedEvent {{ createdAt }} }} }} \
-         reviewThreads(first: 100) {{ nodes {{ id isResolved path line originalLine startLine originalStartLine \
-           diffSide comments(first: 50) {{ nodes {{ id pullRequestReview {{ id state }} viewerDidAuthor author {{ __typename login }} createdAt body }} }} }} }} \
-         pendingReviews: reviews(first: 1, states: PENDING) {{ nodes {{ id }} }} \
+         reviewThreads(first: 100, after: $threadsCursor) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ id isResolved path line originalLine startLine originalStartLine \
+           diffSide comments(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ id pullRequestReview {{ id state }} viewerDidAuthor author {{ __typename login }} createdAt body }} }} }} }} \
+         pendingReviews: reviews(first: 1, states: PENDING) {{ nodes {{ id commit {{ oid }} body \
+           comments(first: 100) {{ totalCount nodes {{ id }} }} }} }} \
          }} }} }}"
     )
 }
@@ -160,12 +164,214 @@ fn fetch_pull_request(document: &str, repo: &str, number: u64) -> Result<Value> 
         .with_context(|| format!("{repo}#{number} not found"))
 }
 
+fn fetch_pull_request_vars(
+    document: &str,
+    repo: &str,
+    number: u64,
+    cursor: Option<(&str, &str)>,
+) -> Result<Value> {
+    let (owner, name) = split_repo(repo)?;
+    let mut args = graphql_args(
+        document,
+        &[("owner", owner), ("name", name)],
+        &[("number", number)],
+    );
+    if let Some((variable, value)) = cursor {
+        args.extend(["-f".to_string(), format!("{variable}={value}")]);
+    }
+    let data = run_graphql(&args)?;
+    data.pointer("/repository/pullRequest")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .with_context(|| format!("{repo}#{number} not found"))
+}
+
+fn connection_nodes_pointer(connection: &[&str]) -> String {
+    let mut path = String::from("/");
+    path.push_str(&connection.join("/"));
+    path.push_str("/nodes");
+    path
+}
+
+fn next_cursor_at(value: &Value, page_info: &str) -> Result<Option<String>> {
+    let has_next = value
+        .pointer(&format!("{page_info}/hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !has_next {
+        return Ok(None);
+    }
+    value
+        .pointer(&format!("{page_info}/endCursor"))
+        .and_then(Value::as_str)
+        .map(|cursor| Some(cursor.to_string()))
+        .context("GitHub returned no cursor for the next page")
+}
+
+fn connection_has_next(pull_request: &Value, connection: &[&str]) -> Result<Option<String>> {
+    let mut base = String::from("/");
+    base.push_str(&connection.join("/"));
+    next_cursor_at(pull_request, &format!("{base}/pageInfo"))
+}
+
+fn extend_connection_pages(
+    document: &str,
+    repo: &str,
+    number: u64,
+    mut pull_request: Value,
+    connection: &[&str],
+    cursor_var: &str,
+) -> Result<Value> {
+    let mut cursor = connection_has_next(&pull_request, connection)?;
+    let mut seen = HashSet::new();
+    while let Some(after) = cursor {
+        if !seen.insert(after.clone()) {
+            bail!("GitHub repeated the cursor for {connection:?}");
+        }
+        let page = fetch_pull_request_vars(document, repo, number, Some((cursor_var, &after)))?;
+        let nodes = page
+            .pointer(&connection_nodes_pointer(connection))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(target) = pull_request.pointer_mut(&connection_nodes_pointer(connection))
+            && let Some(array) = target.as_array_mut()
+        {
+            array.extend(nodes);
+        }
+        cursor = connection_has_next(&page, connection)?;
+    }
+    let mut base = String::from("/");
+    base.push_str(&connection.join("/"));
+    if let Some(page_info) = pull_request
+        .pointer_mut(&format!("{base}/pageInfo"))
+        .and_then(Value::as_object_mut)
+    {
+        page_info.insert("hasNextPage".to_string(), Value::Bool(false));
+        page_info.insert("endCursor".to_string(), Value::Null);
+    }
+    Ok(pull_request)
+}
+
 pub fn fetch_detail(repo: &str, number: u64) -> Result<PrDetail> {
-    model::parse_detail(&fetch_pull_request(&detail_document(), repo, number)?)
+    let document = detail_document();
+    let mut pull_request = fetch_pull_request(&document, repo, number)?;
+    for (connection, cursor_var) in [
+        (&["labels"][..], "labelsCursor"),
+        (&["assignees"][..], "assigneesCursor"),
+        (&["reviewRequests"][..], "requestsCursor"),
+        (&["latestReviews"][..], "reviewsCursor"),
+    ] {
+        pull_request = extend_connection_pages(
+            &document,
+            repo,
+            number,
+            pull_request,
+            connection,
+            cursor_var,
+        )?;
+    }
+    model::parse_detail(&pull_request)
+}
+
+const THREAD_COMMENTS_DOCUMENT: &str = "query($thread: ID!, $cursor: String) { \
+    node(id: $thread) { ... on PullRequestReviewThread { \
+    comments(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } \
+    nodes { id pullRequestReview { id state } viewerDidAuthor author { __typename login } \
+    createdAt body } } } } }";
+
+fn extend_thread_comments(repo: &str, number: u64, mut pull_request: Value) -> Result<Value> {
+    let thread_count = pull_request
+        .pointer("/reviewThreads/nodes")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    for index in 0..thread_count {
+        let node = pull_request
+            .pointer(&format!("/reviewThreads/nodes/{index}"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let thread_id = node
+            .get("id")
+            .and_then(Value::as_str)
+            .context("GitHub returned a review thread without an id")?
+            .to_string();
+        let mut cursor = next_cursor_at(&node, "/comments/pageInfo")?;
+        let mut seen = HashSet::new();
+        while let Some(after) = cursor {
+            if !seen.insert(after.clone()) {
+                bail!("GitHub repeated the cursor for comments of thread {thread_id}");
+            }
+            let args = graphql_args(
+                THREAD_COMMENTS_DOCUMENT,
+                &[("thread", &thread_id), ("cursor", &after)],
+                &[],
+            );
+            let data = run_graphql(&args)?;
+            let comments = data
+                .pointer("/node/comments")
+                .context("GitHub returned no comments for a review thread")?;
+            let nodes = comments
+                .get("nodes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(target) = pull_request
+                .pointer_mut(&format!("/reviewThreads/nodes/{index}/comments/nodes"))
+                .and_then(Value::as_array_mut)
+            {
+                target.extend(nodes);
+            }
+            cursor = next_cursor_at(comments, "/pageInfo")?;
+        }
+        if let Some(page_info) = pull_request
+            .pointer_mut(&format!("/reviewThreads/nodes/{index}/comments/pageInfo"))
+            .and_then(Value::as_object_mut)
+        {
+            page_info.insert("hasNextPage".to_string(), Value::Bool(false));
+            page_info.insert("endCursor".to_string(), Value::Null);
+        }
+    }
+    let _ = (repo, number);
+    Ok(pull_request)
 }
 
 pub fn fetch_activity(repo: &str, number: u64) -> Result<PrActivity> {
-    model::parse_activity(&fetch_pull_request(&activity_document(), repo, number)?)
+    let document = activity_document();
+    let pull_request = fetch_pull_request_vars(&document, repo, number, None)?;
+    let pull_request = extend_connection_pages(
+        &document,
+        repo,
+        number,
+        pull_request,
+        &["reviewThreads"],
+        "threadsCursor",
+    )?;
+    let pull_request = extend_thread_comments(repo, number, pull_request)?;
+    let pull_request = extend_connection_pages(
+        &document,
+        repo,
+        number,
+        pull_request,
+        &["commitList"],
+        "commitsCursor",
+    )?;
+    let pull_request = extend_connection_pages(
+        &document,
+        repo,
+        number,
+        pull_request,
+        &[
+            "commits",
+            "nodes",
+            "0",
+            "commit",
+            "statusCheckRollup",
+            "contexts",
+        ],
+        "checksCursor",
+    )?;
+    model::parse_activity(&pull_request)
 }
 
 /// The diff hunk under each review thread. A hunk runs from its header down to the
@@ -173,26 +379,49 @@ pub fn fetch_activity(repo: &str, number: u64) -> Result<PrActivity> {
 /// conversation; they come in a call of their own, after the comments show.
 fn hunks_document() -> String {
     format!(
-        "query({PR_VARIABLES}) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ \
-         reviewThreads(first: 100) {{ nodes {{ id comments(first: 1) {{ nodes {{ diffHunk }} }} }} }} }} }} }}"
+        "query({PR_VARIABLES}, $cursor: String) {{ repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ \
+         baseRefOid headRefOid \
+         reviewThreads(first: 100, after: $cursor) {{ pageInfo {{ hasNextPage endCursor }}          nodes {{ id comments(first: 1) {{ nodes {{ diffHunk }} }} }} }} }} }} }}"
     )
 }
 
-pub fn fetch_hunks(repo: &str, number: u64) -> Result<HashMap<String, Vec<HunkLine>>> {
-    model::parse_hunks(&fetch_pull_request(&hunks_document(), repo, number)?)
+pub fn fetch_hunks(repo: &str, number: u64) -> Result<model::PrHunks> {
+    let document = hunks_document();
+    let pull_request = fetch_pull_request_vars(&document, repo, number, None)?;
+    let pull_request = extend_connection_pages(
+        &document,
+        repo,
+        number,
+        pull_request,
+        &["reviewThreads"],
+        "cursor",
+    )?;
+    model::parse_hunks(&pull_request)
 }
 
 const FILES_DOCUMENT: &str = "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { \
     repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+    baseRefOid headRefOid \
     files(first: 100, after: $cursor) { totalCount pageInfo { hasNextPage endCursor } \
     nodes { path additions deletions changeType viewerViewedState } } } } }";
 
-/// Follows the cursor until GitHub reports no next page. After each page, `progress` gets
-/// the files fetched so far and the PR's total.
+/// Follows the cursor until GitHub reports no next page. Every page must describe the
+/// expected commits: a push during pagination fails the fetch instead of mixing files.
 pub fn fetch_files(
     repo: &str,
     number: u64,
+    expected: &model::Revision,
+    progress: impl FnMut(usize, usize),
+) -> Result<Vec<ChangedFile>> {
+    fetch_files_pages(repo, number, expected, progress, run_graphql)
+}
+
+fn fetch_files_pages(
+    repo: &str,
+    number: u64,
+    expected: &model::Revision,
     mut progress: impl FnMut(usize, usize),
+    mut call: impl FnMut(&[String]) -> Result<Value>,
 ) -> Result<Vec<ChangedFile>> {
     let (owner, name) = split_repo(repo)?;
     let mut files = Vec::new();
@@ -211,9 +440,31 @@ pub fn fetch_files(
         if let Some(after) = &cursor {
             args.extend(["-f".to_string(), format!("cursor={after}")]);
         }
-        let data = run_graphql(&args)?;
-        let raw = data
-            .pointer("/repository/pullRequest/files")
+        let data = call(&args)?;
+        let pull_request = data
+            .pointer("/repository/pullRequest")
+            .with_context(|| format!("{repo}#{number} has no files field"))?;
+        let revision = model::Revision {
+            base_oid: pull_request
+                .get("baseRefOid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            head_oid: pull_request
+                .get("headRefOid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        };
+        if &revision != expected {
+            bail!(
+                "{}#{} changed while its files loaded; press r to reload",
+                repo,
+                number
+            );
+        }
+        let raw = pull_request
+            .get("files")
             .with_context(|| format!("{repo}#{number} has no files field"))?;
         let page = model::parse_files_page(raw)?;
         files.extend(page.files);
@@ -235,10 +486,11 @@ const OPEN_LINKS_PAGES: usize = 10;
 
 /// Every open PR of a repo, with only the branch names that link a stack. One request
 /// per 100 PRs, however deep the stacks are.
-pub fn fetch_open_links(repo: &str) -> Result<Vec<Link>> {
+pub fn fetch_open_links(repo: &str) -> Result<stack::OpenLinks> {
     let (owner, name) = split_repo(repo)?;
     let mut links = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut complete = false;
     for _ in 0..OPEN_LINKS_PAGES {
         let mut args = graphql_args(
             OPEN_LINKS_DOCUMENT,
@@ -256,10 +508,13 @@ pub fn fetch_open_links(repo: &str) -> Result<Vec<Link>> {
         links.extend(page);
         match next {
             Some(next) => cursor = Some(next),
-            None => break,
+            None => {
+                complete = true;
+                break;
+            }
         }
     }
-    Ok(links)
+    Ok(stack::OpenLinks { links, complete })
 }
 
 /// Sets the viewer's Viewed checkbox, the same one the web shows, for each path: one
@@ -333,6 +588,13 @@ pub struct Review<'a> {
     pub head_oid: &'a str,
 }
 
+/// A review submission's PR, head, and the pending review the user confirmed.
+pub struct Submission<'a> {
+    pub pull_request_id: &'a str,
+    pub head_oid: &'a str,
+    pub pending: Option<&'a PendingReviewSnapshot>,
+}
+
 /// Creates your pending review: a review with no verdict, which GitHub keeps hidden
 /// from others until you submit it. GitHub allows one per person per PR.
 fn start_pending_review(review: &Review) -> Result<String> {
@@ -346,14 +608,114 @@ fn start_pending_review(review: &Review) -> Result<String> {
         .context("GitHub did not create the pending review")
 }
 
-/// Your pending review on the PR, asked fresh: the app's copy may predate a comment you
-/// just added, or a review you started on the web.
-fn find_pending_review(pull_request_id: &str) -> Result<Option<String>> {
+/// Your pending review on the PR, asked fresh with its commit, body and comments.
+fn fetch_pending_review(pull_request_id: &str) -> Result<Option<PendingReviewSnapshot>> {
     let document = "query($pr: ID!) { node(id: $pr) { ... on PullRequest { \
-                    reviews(first: 1, states: PENDING) { nodes { id } } } } }";
+                    reviews(first: 1, states: PENDING) { nodes { id commit { oid } body \
+                    comments(first: 100) { totalCount nodes { id } } } } } } }";
     let response = run_graphql(&graphql_args(document, &[("pr", pull_request_id)], &[]))?;
-    let id = response.pointer("/node/reviews/nodes/0/id");
-    Ok(id.and_then(Value::as_str).map(str::to_string))
+    let review = response.pointer("/node/reviews/nodes/0");
+    let Some(review) = review.filter(|review| !review.is_null()) else {
+        return Ok(None);
+    };
+    let id = review
+        .get("id")
+        .and_then(Value::as_str)
+        .context("GitHub returned a pending review without an id")?
+        .to_string();
+    let comments = review.get("comments");
+    let comment_ids: Vec<String> = comments
+        .and_then(|comments| comments.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|node| node.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let comment_count = comments
+        .and_then(|comments| comments.get("totalCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(comment_ids.len() as u64);
+    Ok(Some(PendingReviewSnapshot {
+        id,
+        commit_oid: review
+            .pointer("/commit/oid")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        body: review
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        comment_ids,
+        comment_count,
+    }))
+}
+
+/// The specific pending review, with its commit, body and comments.
+fn fetch_pending_review_by_id(review_id: &str) -> Result<Option<PendingReviewSnapshot>> {
+    let document = "query($review: ID!) { node(id: $review) { ... on PullRequestReview { \
+                    id commit { oid } body comments(first: 100) { totalCount nodes { id } } \
+                    state } } }";
+    let response = run_graphql(&graphql_args(document, &[("review", review_id)], &[]))?;
+    let review = response.pointer("/node");
+    let Some(review) = review.filter(|review| !review.is_null()) else {
+        return Ok(None);
+    };
+    if review.get("state").and_then(Value::as_str) != Some("PENDING") {
+        return Ok(None);
+    }
+    let id = review
+        .get("id")
+        .and_then(Value::as_str)
+        .context("GitHub returned a pending review without an id")?
+        .to_string();
+    let comments = review.get("comments");
+    let comment_ids: Vec<String> = comments
+        .and_then(|comments| comments.get("nodes"))
+        .and_then(Value::as_array)
+        .map(|nodes| {
+            nodes
+                .iter()
+                .filter_map(|node| node.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let comment_count = comments
+        .and_then(|comments| comments.get("totalCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(comment_ids.len() as u64);
+    Ok(Some(PendingReviewSnapshot {
+        id,
+        commit_oid: review
+            .pointer("/commit/oid")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        body: review
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        comment_ids,
+        comment_count,
+    }))
+}
+
+fn same_pending_review(left: &PendingReviewSnapshot, right: &PendingReviewSnapshot) -> bool {
+    left.id == right.id
+        && left.commit_oid == right.commit_oid
+        && left.body == right.body
+        && left.comment_count == right.comment_count
+        && same_comment_ids(&left.comment_ids, &right.comment_ids)
+}
+
+/// Your pending review's id, asked fresh for line comments that create or join one.
+fn find_pending_review(pull_request_id: &str) -> Result<Option<String>> {
+    Ok(fetch_pending_review(pull_request_id)?.map(|review| review.id))
 }
 
 /// Adds a line comment to your pending review, creating the review first when there is
@@ -392,55 +754,194 @@ pub fn add_line_comment(target: &Review, comment: &NewComment) -> Result<String>
     Ok(review)
 }
 
-/// Submits your pending review with a verdict, or sends a new review in one step when
-/// there is no pending one. The review is looked up fresh, as in `add_line_comment`.
-pub fn submit_review(target: &Review, verdict: Verdict, body: &str) -> Result<()> {
-    let found = find_pending_review(target.pull_request_id)?;
-    let args = match found.as_deref() {
-        Some(review) => graphql_args(
-            "mutation($review: ID!, $event: PullRequestReviewEvent!, $body: String) { \
-             submitPullRequestReview(input: { pullRequestReviewId: $review, event: $event, \
-             body: $body }) { pullRequestReview { id } } }",
-            &[
-                ("review", review),
-                ("event", verdict.graphql()),
-                ("body", body),
-            ],
-            &[],
+#[derive(Debug)]
+enum SubmitPlan {
+    Existing(String),
+    New,
+}
+
+/// Decides how a submission proceeds, or why it must not proceed. A pending review the
+/// user did not see, or one that changed since it was loaded, is never submitted in
+/// place of the confirmed one.
+fn plan_submission(
+    expected: Option<&PendingReviewSnapshot>,
+    found: Option<&PendingReviewSnapshot>,
+    head_oid: &str,
+) -> std::result::Result<SubmitPlan, String> {
+    match (expected, found) {
+        (None, None) => Ok(SubmitPlan::New),
+        (None, Some(_)) => Err(
+            "a pending review appeared on GitHub while you were writing; press r to load it before submitting"
+                .to_string(),
         ),
-        None => graphql_args(
-            "mutation($pr: ID!, $commit: GitObjectID!, $event: PullRequestReviewEvent!, \
-             $body: String) { addPullRequestReview(input: { pullRequestId: $pr, \
-             commitOID: $commit, event: $event, body: $body }) { pullRequestReview { id } } }",
-            &[
-                ("pr", target.pull_request_id),
-                ("commit", target.head_oid),
-                ("event", verdict.graphql()),
-                ("body", body),
-            ],
-            &[],
+        (Some(_), None) => Err(
+            "your pending review was submitted or discarded elsewhere; press r and try again"
+                .to_string(),
+        ),
+        (Some(expected), Some(found)) => {
+            if expected.id != found.id {
+                return Err(
+                    "your pending review was replaced on GitHub; press r and try again".to_string(),
+                );
+            }
+            if expected.body != found.body
+                || expected.comment_count != found.comment_count
+                || !same_comment_ids(&expected.comment_ids, &found.comment_ids)
+            {
+                return Err(
+                    "your pending review changed on GitHub; press r and try again".to_string(),
+                );
+            }
+            if expected.commit_oid != found.commit_oid {
+                return Err(
+                    "your pending review changed on GitHub; press r and try again".to_string(),
+                );
+            }
+            if let Some(commit) = found.commit_oid.as_deref()
+                && commit != head_oid
+            {
+                return Err(
+                    "your pending review belongs to an older commit; discard it with X or submit it on GitHub"
+                        .to_string(),
+                );
+            }
+            Ok(SubmitPlan::Existing(found.id.clone()))
+        }
+    }
+}
+
+fn same_comment_ids(left: &[String], right: &[String]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut left = left.to_vec();
+    let mut right = right.to_vec();
+    left.sort();
+    right.sort();
+    left == right
+}
+
+/// Submits the pending review the user confirmed, or sends a new review in one step
+/// when they confirmed one with no pending review.
+pub fn submit_review(target: &Submission, verdict: Verdict, body: &str) -> Result<()> {
+    let found = fetch_pending_review(target.pull_request_id)?;
+    let plan = plan_submission(target.pending, found.as_ref(), target.head_oid)
+        .map_err(anyhow::Error::msg)?;
+    let (path, args) = match plan {
+        SubmitPlan::Existing(review) => (
+            "/submitPullRequestReview/pullRequestReview/id",
+            graphql_args(
+                "mutation($review: ID!, $event: PullRequestReviewEvent!, $body: String) { \
+                 submitPullRequestReview(input: { pullRequestReviewId: $review, event: $event, \
+                 body: $body }) { pullRequestReview { id } } }",
+                &[
+                    ("review", review.as_str()),
+                    ("event", verdict.graphql()),
+                    ("body", body),
+                ],
+                &[],
+            ),
+        ),
+        SubmitPlan::New => (
+            "/addPullRequestReview/pullRequestReview/id",
+            graphql_args(
+                "mutation($pr: ID!, $commit: GitObjectID!, $event: PullRequestReviewEvent!, \
+                 $body: String) { addPullRequestReview(input: { pullRequestId: $pr, \
+                 commitOID: $commit, event: $event, body: $body }) { pullRequestReview { id } } }",
+                &[
+                    ("pr", target.pull_request_id),
+                    ("commit", target.head_oid),
+                    ("event", verdict.graphql()),
+                    ("body", body),
+                ],
+                &[],
+            ),
         ),
     };
-    run_graphql(&args)?;
+    let response = run_graphql(&args)?;
+    if response.pointer(path).is_none_or(Value::is_null) {
+        bail!("GitHub did not accept the review; press r to check its state");
+    }
     Ok(())
 }
 
-/// Replies to a review thread. With a pending review of yours on the PR, GitHub puts the
-/// reply in it, as its web page does; otherwise the reply is posted at once.
-pub fn reply_to_thread(thread: &str, body: &str) -> Result<()> {
-    let document = "mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply(\
-                    input: { pullRequestReviewThreadId: $thread, body: $body }) { comment { id } } }";
-    let response = run_graphql(&graphql_args(
-        document,
-        &[("thread", thread), ("body", body)],
-        &[],
-    ))?;
-    if response
-        .pointer("/addPullRequestReviewThreadReply/comment")
-        .is_none_or(Value::is_null)
-    {
-        bail!("GitHub did not take the reply");
+/// Replies to a review thread. With a pending review, the reply joins that exact review
+/// only when it matches the pending review the user confirmed; otherwise the reply is
+/// posted at once and GitHub's returned comment state must confirm the outcome.
+fn plan_reply(
+    expected: Option<&str>,
+    found: Option<&str>,
+) -> std::result::Result<Option<String>, &'static str> {
+    match (expected, found) {
+        (Some(expected), Some(found)) if expected == found => Ok(Some(found.to_string())),
+        (Some(_), _) => Err(
+            "your pending review changed on GitHub: the reply was not posted; press r and try again",
+        ),
+        (None, Some(_)) => Err(
+            "a pending review now exists on GitHub, so this reply would join it instead of posting at once; press r to load it before replying",
+        ),
+        (None, None) => Ok(None),
     }
+}
+
+fn check_reply_outcome(pending: Option<&str>, comment: &Value) -> Result<()> {
+    let state = comment
+        .get("state")
+        .and_then(Value::as_str)
+        .context("GitHub did not say whether the reply is pending or posted; press r to check")?;
+    match pending {
+        Some(expected) => {
+            let review_id = comment
+                .pointer("/pullRequestReview/id")
+                .and_then(Value::as_str);
+            let review_state = comment
+                .pointer("/pullRequestReview/state")
+                .and_then(Value::as_str);
+            if state != "PENDING" || review_state != Some("PENDING") || review_id != Some(expected)
+            {
+                bail!(
+                    "GitHub did not keep the reply in your pending review; press r to check where it went"
+                );
+            }
+        }
+        None if state != "SUBMITTED" => {
+            bail!("GitHub did not post the reply at once; press r to check where it went");
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+pub fn reply_to_thread(
+    pull_request_id: &str,
+    thread: &str,
+    body: &str,
+    expected_pending: Option<&str>,
+) -> Result<()> {
+    let found = fetch_pending_review(pull_request_id)?;
+    let pending = plan_reply(expected_pending, found.as_ref().map(|r| r.id.as_str()))
+        .map_err(anyhow::Error::msg)?;
+    let (document, strings) = match pending.as_deref() {
+        Some(review) => (
+            "mutation($thread: ID!, $body: String!, $review: ID!) { \
+             addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $thread, \
+             pullRequestReviewId: $review, body: $body }) { comment { id state \
+             pullRequestReview { id state } } } }",
+            vec![("thread", thread), ("body", body), ("review", review)],
+        ),
+        None => (
+            "mutation($thread: ID!, $body: String!) { addPullRequestReviewThreadReply(\
+             input: { pullRequestReviewThreadId: $thread, body: $body }) { comment { id state \
+             pullRequestReview { id state } } } }",
+            vec![("thread", thread), ("body", body)],
+        ),
+    };
+    let response = run_graphql(&graphql_args(document, &strings, &[]))?;
+    let comment = response
+        .pointer("/addPullRequestReviewThreadReply/comment")
+        .filter(|comment| !comment.is_null())
+        .context("GitHub did not take the reply")?;
+    check_reply_outcome(pending.as_deref(), comment)?;
     Ok(())
 }
 
@@ -534,14 +1035,144 @@ pub fn set_draft(pull_request_id: &str, draft: bool) -> Result<()> {
 
 /// Deletes your pending review and every line comment in it. The review is looked up
 /// fresh, as in `add_line_comment`.
-pub fn discard_review(pull_request_id: &str) -> Result<()> {
-    let Some(pending_review) = find_pending_review(pull_request_id)? else {
-        bail!("you have no pending review on GitHub now: it was submitted or deleted elsewhere");
-    };
-    let document = "mutation($review: ID!) { deletePullRequestReview(input: { \
+const DISCARD_REVIEW_DOCUMENT: &str = "mutation($review: ID!) { deletePullRequestReview(input: { \
                     pullRequestReviewId: $review }) { pullRequestReview { id } } }";
-    run_graphql(&graphql_args(document, &[("review", &pending_review)], &[]))?;
+
+/// Deletes the exact pending review the user confirmed. The id is never resolved again,
+/// so a different pending review created since cannot be deleted in its place.
+pub fn discard_review(review_id: &str, expected: Option<&PendingReviewSnapshot>) -> Result<()> {
+    if let Some(expected) = expected {
+        let found = fetch_pending_review_by_id(review_id)?;
+        let matches = found
+            .as_ref()
+            .is_some_and(|found| same_pending_review(expected, found));
+        if !matches {
+            bail!(
+                "your pending review changed on GitHub; press r and try again before discarding it"
+            );
+        }
+    }
+    let response = run_graphql(&graphql_args(
+        DISCARD_REVIEW_DOCUMENT,
+        &[("review", review_id)],
+        &[],
+    ))
+    .map_err(gone_review)?;
+    if response
+        .pointer("/deletePullRequestReview/pullRequestReview")
+        .is_none_or(Value::is_null)
+    {
+        bail!("GitHub did not delete the pending review; it may have changed or disappeared");
+    }
     Ok(())
+}
+
+fn gone_review(error: anyhow::Error) -> anyhow::Error {
+    if format!("{error:#}").contains("Could not resolve to a node") {
+        return anyhow::anyhow!(
+            "this pending review is no longer on GitHub: it was submitted, deleted or replaced"
+        );
+    }
+    error
+}
+
+/// Reviewer node ids, grouped by the input field each kind takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewerIds {
+    pub users: Vec<String>,
+    pub bots: Vec<String>,
+    pub teams: Vec<String>,
+}
+
+impl ReviewerIds {
+    pub fn push(&mut self, kind: ReviewerKind, id: &str) {
+        let list = match kind {
+            ReviewerKind::Bot => &mut self.bots,
+            ReviewerKind::Team => &mut self.teams,
+            ReviewerKind::User | ReviewerKind::Mannequin | ReviewerKind::Other => &mut self.users,
+        };
+        list.push(id.to_string());
+    }
+}
+
+const DISMISS_REVIEW_DOCUMENT: &str = "mutation($review: ID!, $message: String!) { \
+    dismissPullRequestReview(input: { pullRequestReviewId: $review, message: $message }) \
+    { clientMutationId } }";
+
+/// Applies the reviewer checklist in one GraphQL request. `requested` replaces the
+/// pending request set; `rerequested` asks reviewers who already reviewed to review again.
+pub fn update_reviewers(
+    pull_request_id: &str,
+    requested: Option<&ReviewerIds>,
+    rerequested: Option<&ReviewerIds>,
+) -> Result<()> {
+    let Some(document) = reviewers_document(requested.is_some(), rerequested.is_some()) else {
+        return Ok(());
+    };
+    let mut args = graphql_args(&document, &[("pr", pull_request_id)], &[]);
+    if let Some(ids) = requested {
+        append_reviewer_ids(&mut args, ["userIds", "botIds", "teamIds"], ids);
+    }
+    if let Some(ids) = rerequested {
+        append_reviewer_ids(
+            &mut args,
+            ["rerequestUserIds", "rerequestBotIds", "rerequestTeamIds"],
+            ids,
+        );
+    }
+    run_graphql(&args)?;
+    Ok(())
+}
+
+/// The reviewer mutations for one request: a pending set replacement, a re-request, or
+/// both. GraphQL refuses a declared variable that goes unused, so each field declares
+/// its own variables.
+fn reviewers_document(requested: bool, rerequested: bool) -> Option<String> {
+    if !requested && !rerequested {
+        return None;
+    }
+    let mut variables = String::from("$pr: ID!");
+    let mut fields = String::new();
+    if requested {
+        variables.push_str(", $userIds: [ID!], $botIds: [ID!], $teamIds: [ID!]");
+        fields.push_str(
+            " requestReviews(input: { pullRequestId: $pr, userIds: $userIds, botIds: $botIds, \
+             teamIds: $teamIds, union: false }) { clientMutationId }",
+        );
+    }
+    if rerequested {
+        variables.push_str(
+            ", $rerequestUserIds: [ID!], $rerequestBotIds: [ID!], $rerequestTeamIds: [ID!]",
+        );
+        fields.push_str(
+            " rerequestReviews(input: { pullRequestId: $pr, userIds: $rerequestUserIds, \
+             botIds: $rerequestBotIds, teamIds: $rerequestTeamIds }) { clientMutationId }",
+        );
+    }
+    Some(format!("mutation({variables}) {{{fields} }}"))
+}
+
+/// Dismisses a submitted review with a message.
+pub fn dismiss_review(pull_request_review_id: &str, message: &str) -> Result<()> {
+    run_graphql(&graphql_args(
+        DISMISS_REVIEW_DOCUMENT,
+        &[("review", pull_request_review_id), ("message", message)],
+        &[],
+    ))?;
+    Ok(())
+}
+
+fn append_reviewer_ids(args: &mut Vec<String>, variables: [&str; 3], ids: &ReviewerIds) {
+    let groups = [
+        (variables[0], &ids.users),
+        (variables[1], &ids.bots),
+        (variables[2], &ids.teams),
+    ];
+    for (variable, values) in groups {
+        for id in values {
+            args.extend(["-f".to_string(), format!("{variable}[]={id}")]);
+        }
+    }
 }
 
 /// Merges the PR, or turns auto-merge on or off. `head_oid` is the head you saw: GitHub
@@ -579,30 +1210,209 @@ fn disable_auto_merge(pull_request_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every label of the repo, by name. One page holds 100; more are rare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgMember {
+    pub id: String,
+    pub login: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgTeam {
+    pub id: String,
+    pub name: String,
+}
+
+/// The organization that owns a repo: members for mentions and reviewer requests, and
+/// teams for reviewer requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrgDirectory {
+    pub members: Vec<OrgMember>,
+    pub teams: Vec<OrgTeam>,
+}
+
+impl OrgDirectory {
+    pub fn logins(&self) -> Vec<String> {
+        self.members
+            .iter()
+            .map(|member| member.login.clone())
+            .collect()
+    }
+}
+
+const ORG_MEMBERS_DOCUMENT: &str = "query($owner: String!, $name: String!, $cursor: String) { \
+    repository(owner: $owner, name: $name) { owner { __typename \
+    ... on Organization { membersWithRole(first: 100, after: $cursor) { \
+    pageInfo { hasNextPage endCursor } nodes { id login } } } } } }";
+
+const ORG_TEAMS_DOCUMENT: &str = "query($owner: String!, $name: String!, $cursor: String) { \
+    repository(owner: $owner, name: $name) { owner { __typename \
+    ... on Organization { teams(first: 100, after: $cursor) { \
+    pageInfo { hasNextPage endCursor } nodes { id name } } } } } }";
+
+/// The members and teams of the organization that owns `repo`. A repository owned by a
+/// user has neither. Reads 100 per page.
+pub fn org_directory(repo: &str) -> Result<OrgDirectory> {
+    let Some(members) = org_members(repo)? else {
+        return Ok(OrgDirectory::default());
+    };
+    let mut teams = org_teams(repo)?;
+    teams.sort_by_key(|team| team.name.to_lowercase());
+    Ok(OrgDirectory { members, teams })
+}
+
+fn org_members(repo: &str) -> Result<Option<Vec<OrgMember>>> {
+    let (owner, name) = split_repo(repo)?;
+    let mut members = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = graphql_args(
+            ORG_MEMBERS_DOCUMENT,
+            &[("owner", owner), ("name", name)],
+            &[],
+        );
+        if let Some(after) = &cursor {
+            args.extend(["-f".to_string(), format!("cursor={after}")]);
+        }
+        let data = run_graphql(&args)?;
+        let repository_owner = data
+            .pointer("/repository/owner")
+            .context("GitHub returned no repository owner")?;
+        let Some(connection) = repository_owner.get("membersWithRole") else {
+            // The owner is a user, not an organization.
+            return Ok(None);
+        };
+        let (page, next) = parse_org_members_page(connection)?;
+        members.extend(page);
+        match next {
+            Some(after) => cursor = Some(after),
+            None => break,
+        }
+    }
+    members.sort_by_key(|member| member.login.to_lowercase());
+    Ok(Some(members))
+}
+
+fn org_teams(repo: &str) -> Result<Vec<OrgTeam>> {
+    let (owner, name) = split_repo(repo)?;
+    let mut teams = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = graphql_args(ORG_TEAMS_DOCUMENT, &[("owner", owner), ("name", name)], &[]);
+        if let Some(after) = &cursor {
+            args.extend(["-f".to_string(), format!("cursor={after}")]);
+        }
+        let data = run_graphql(&args)?;
+        let repository_owner = data
+            .pointer("/repository/owner")
+            .context("GitHub returned no repository owner")?;
+        let Some(connection) = repository_owner.get("teams") else {
+            return Ok(Vec::new());
+        };
+        let (page, next) = parse_org_teams_page(connection)?;
+        teams.extend(page);
+        match next {
+            Some(after) => cursor = Some(after),
+            None => break,
+        }
+    }
+    Ok(teams)
+}
+
+fn page_cursor(connection: &Value, what: &str) -> Result<Option<String>> {
+    let page_info = connection.get("pageInfo");
+    let has_next = page_info
+        .and_then(|info| info.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !has_next {
+        return Ok(None);
+    }
+    let next = page_info
+        .and_then(|info| info.get("endCursor"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .with_context(|| {
+            format!("GitHub returned no cursor for the next page of organization {what}")
+        })?;
+    Ok(Some(next))
+}
+
+/// One page of an organization's members: the members with ids, and the next cursor.
+fn parse_org_members_page(members: &Value) -> Result<(Vec<OrgMember>, Option<String>)> {
+    let nodes = members
+        .get("nodes")
+        .and_then(Value::as_array)
+        .context("GitHub returned no organization members")?;
+    let page: Vec<OrgMember> = nodes
+        .iter()
+        .filter_map(|node| {
+            let id = node.get("id")?.as_str()?.to_string();
+            let login = node.get("login")?.as_str()?.to_string();
+            Some(OrgMember { id, login })
+        })
+        .collect();
+    Ok((page, page_cursor(members, "members")?))
+}
+
+/// One page of an organization's teams: the teams with ids, and the next cursor.
+fn parse_org_teams_page(teams: &Value) -> Result<(Vec<OrgTeam>, Option<String>)> {
+    let nodes = teams
+        .get("nodes")
+        .and_then(Value::as_array)
+        .context("GitHub returned no organization teams")?;
+    let page: Vec<OrgTeam> = nodes
+        .iter()
+        .filter_map(|node| {
+            let id = node.get("id")?.as_str()?.to_string();
+            let name = node.get("name")?.as_str()?.to_string();
+            Some(OrgTeam { id, name })
+        })
+        .collect();
+    Ok((page, page_cursor(teams, "teams")?))
+}
+
+/// Every label of the repo, by name, following every page.
 pub fn repo_labels(repo: &str) -> Result<Vec<RepoLabel>> {
     let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
-    let document = "query($owner: String!, $name: String!) { repository(owner: $owner, \
-                    name: $name) { labels(first: 100, orderBy: { field: NAME, direction: ASC }) \
-                    { nodes { id name color } } } }";
-    let response = run_graphql(&graphql_args(
-        document,
-        &[("owner", owner), ("name", name)],
-        &[],
-    ))?;
-    let nodes = response
-        .pointer("/repository/labels/nodes")
-        .and_then(Value::as_array)
-        .context("GitHub returned no labels")?;
-    let label = |node: &Value| {
-        let field = |key: &str| node.get(key).and_then(Value::as_str).map(str::to_string);
-        Some(RepoLabel {
-            id: field("id")?,
-            name: field("name")?,
-            color: field("color").unwrap_or_default(),
-        })
-    };
-    Ok(nodes.iter().filter_map(label).collect())
+    let document = "query($owner: String!, $name: String!, $cursor: String) { \
+                    repository(owner: $owner, name: $name) { \
+                    labels(first: 100, after: $cursor, orderBy: { field: NAME, direction: ASC }) \
+                    { pageInfo { hasNextPage endCursor } nodes { id name color } } } }";
+    let mut labels = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen = HashSet::new();
+    loop {
+        let mut strings = vec![("owner", owner), ("name", name)];
+        if let Some(after) = &cursor {
+            strings.push(("cursor", after));
+        }
+        let response = run_graphql(&graphql_args(document, &strings, &[]))?;
+        let connection = response
+            .pointer("/repository/labels")
+            .context("GitHub returned no labels")?;
+        let nodes = connection
+            .get("nodes")
+            .and_then(Value::as_array)
+            .context("GitHub returned no labels")?;
+        let label = |node: &Value| {
+            let field = |key: &str| node.get(key).and_then(Value::as_str).map(str::to_string);
+            Some(RepoLabel {
+                id: field("id")?,
+                name: field("name")?,
+                color: field("color").unwrap_or_default(),
+            })
+        };
+        labels.extend(nodes.iter().filter_map(label));
+        match next_cursor_at(connection, "/pageInfo")? {
+            Some(after) => {
+                if !seen.insert(after.clone()) {
+                    bail!("GitHub repeated the cursor for repository labels");
+                }
+                cursor = Some(after);
+            }
+            None => return Ok(labels),
+        }
+    }
 }
 
 /// Adds and removes labels on a PR, one call each.
@@ -1000,5 +1810,315 @@ mod tests {
         let document = group_document();
         assert!(document.starts_with("query($q: String!)"));
         assert!(document.contains("search(query: $q, type: ISSUE, first: 100)"));
+    }
+
+    #[test]
+    fn org_members_and_teams_read_the_owner_organization_and_follow_the_cursor() {
+        assert!(ORG_MEMBERS_DOCUMENT.contains("... on Organization"));
+        assert!(ORG_MEMBERS_DOCUMENT.contains("membersWithRole(first: 100, after: $cursor)"));
+        assert!(ORG_MEMBERS_DOCUMENT.contains("nodes { id login }"));
+        assert!(ORG_TEAMS_DOCUMENT.contains("teams(first: 100, after: $cursor)"));
+        assert!(ORG_TEAMS_DOCUMENT.contains("nodes { id name }"));
+
+        let first = serde_json::json!({
+            "pageInfo": { "hasNextPage": true, "endCursor": "cursor1" },
+            "nodes": [{ "id": "U1", "login": "alice" }, { "id": "U2", "login": "bob" }]
+        });
+        let (members, next) = parse_org_members_page(&first).unwrap();
+        assert_eq!(
+            members,
+            [
+                OrgMember {
+                    id: "U1".to_string(),
+                    login: "alice".to_string()
+                },
+                OrgMember {
+                    id: "U2".to_string(),
+                    login: "bob".to_string()
+                }
+            ]
+        );
+        assert_eq!(next.as_deref(), Some("cursor1"));
+
+        let last = serde_json::json!({
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [{ "id": "U3", "login": "carol" }]
+        });
+        assert_eq!(
+            parse_org_members_page(&last).unwrap(),
+            (
+                vec![OrgMember {
+                    id: "U3".to_string(),
+                    login: "carol".to_string()
+                }],
+                None
+            )
+        );
+
+        let teams = serde_json::json!({
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [{ "id": "T1", "name": "backend" }]
+        });
+        assert_eq!(
+            parse_org_teams_page(&teams).unwrap(),
+            (
+                vec![OrgTeam {
+                    id: "T1".to_string(),
+                    name: "backend".to_string()
+                }],
+                None
+            )
+        );
+
+        let missing_cursor = serde_json::json!({
+            "pageInfo": { "hasNextPage": true },
+            "nodes": []
+        });
+        assert!(parse_org_members_page(&missing_cursor).is_err());
+    }
+
+    #[test]
+    fn reviewer_updates_batch_request_and_rerequest_in_one_mutation() {
+        assert_eq!(reviewers_document(false, false), None);
+        let request = reviewers_document(true, false).unwrap();
+        assert!(request.contains("union: false"));
+        assert!(request.contains("$userIds: [ID!]"));
+        assert!(!request.contains("$rerequestUserIds"));
+        let rerequest = reviewers_document(false, true).unwrap();
+        assert!(rerequest.contains("rerequestReviews(input:"));
+        assert!(rerequest.contains("$rerequestUserIds: [ID!]"));
+        assert!(!rerequest.contains("$userIds:"));
+        assert!(!rerequest.contains("union: false"));
+        let both = reviewers_document(true, true).unwrap();
+        assert!(both.contains("union: false"));
+        assert!(
+            both.contains("$rerequestUserIds: [ID!]")
+                && both.contains("userIds: $rerequestUserIds")
+        );
+        assert!(both.contains("$userIds: [ID!]") && both.contains("userIds: $userIds"));
+        assert!(DISMISS_REVIEW_DOCUMENT.contains("dismissPullRequestReview(input:"));
+        assert!(DISMISS_REVIEW_DOCUMENT.contains("message: $message"));
+        let mut ids = ReviewerIds::default();
+        ids.push(ReviewerKind::User, "U1");
+        ids.push(ReviewerKind::Team, "T1");
+        ids.push(ReviewerKind::Bot, "B1");
+        ids.push(ReviewerKind::Mannequin, "M1");
+        let mut args = vec!["-f".to_string(), "query=test".to_string()];
+        append_reviewer_ids(&mut args, ["userIds", "botIds", "teamIds"], &ids);
+        append_reviewer_ids(
+            &mut args,
+            ["rerequestUserIds", "rerequestBotIds", "rerequestTeamIds"],
+            &ids,
+        );
+        for pair in [
+            "userIds[]=U1",
+            "userIds[]=M1",
+            "teamIds[]=T1",
+            "botIds[]=B1",
+            "rerequestUserIds[]=U1",
+            "rerequestTeamIds[]=T1",
+        ] {
+            assert!(args.iter().any(|arg| arg == pair), "{args:?}");
+        }
+    }
+
+    fn pending(id: &str, commit: &str, comments: &[&str]) -> PendingReviewSnapshot {
+        PendingReviewSnapshot {
+            id: id.to_string(),
+            commit_oid: Some(commit.to_string()),
+            body: String::new(),
+            comment_ids: comments.iter().map(|id| id.to_string()).collect(),
+            comment_count: comments.len() as u64,
+        }
+    }
+
+    #[test]
+    fn review_submission_only_submits_the_pending_review_the_user_confirmed() {
+        let expected = pending("PRR_1", "head", &["C1"]);
+        assert!(matches!(
+            plan_submission(None, None, "head"),
+            Ok(SubmitPlan::New)
+        ));
+        assert!(
+            plan_submission(None, Some(&expected), "head")
+                .unwrap_err()
+                .contains("appeared")
+        );
+        assert!(
+            plan_submission(Some(&expected), None, "head")
+                .unwrap_err()
+                .contains("submitted or discarded")
+        );
+        let replacement = pending("PRR_2", "head", &["C1"]);
+        assert!(
+            plan_submission(Some(&expected), Some(&replacement), "head")
+                .unwrap_err()
+                .contains("replaced")
+        );
+        let changed = pending("PRR_1", "head", &["C1", "C2"]);
+        assert!(
+            plan_submission(Some(&expected), Some(&changed), "head")
+                .unwrap_err()
+                .contains("changed")
+        );
+        let older = pending("PRR_1", "older", &["C1"]);
+        assert!(
+            plan_submission(Some(&older), Some(&older), "head")
+                .unwrap_err()
+                .contains("older commit")
+        );
+        match plan_submission(Some(&expected), Some(&expected), "head") {
+            Ok(SubmitPlan::Existing(id)) => assert_eq!(id, "PRR_1"),
+            _ => panic!("the confirmed pending review is submitted"),
+        }
+    }
+
+    #[test]
+    fn reply_planning_and_outcome_never_turn_a_draft_into_a_published_reply() {
+        assert_eq!(plan_reply(None, None), Ok(None));
+        assert!(
+            plan_reply(None, Some("P1"))
+                .unwrap_err()
+                .contains("pending review")
+        );
+        assert!(
+            plan_reply(Some("P1"), None)
+                .unwrap_err()
+                .contains("changed")
+        );
+        assert!(
+            plan_reply(Some("P1"), Some("P2"))
+                .unwrap_err()
+                .contains("changed")
+        );
+        assert_eq!(
+            plan_reply(Some("P1"), Some("P1")),
+            Ok(Some("P1".to_string()))
+        );
+
+        let draft = serde_json::json!({
+            "state": "PENDING",
+            "pullRequestReview": { "id": "P1", "state": "PENDING" }
+        });
+        assert!(check_reply_outcome(Some("P1"), &draft).is_ok());
+        assert!(check_reply_outcome(Some("P2"), &draft).is_err());
+        let published = serde_json::json!({ "state": "SUBMITTED" });
+        assert!(check_reply_outcome(None, &published).is_ok());
+        assert!(check_reply_outcome(Some("P1"), &published).is_err());
+        assert!(check_reply_outcome(None, &draft).is_err());
+        assert!(check_reply_outcome(None, &serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn pending_review_discard_and_gone_errors_name_the_bound_review() {
+        assert!(DISCARD_REVIEW_DOCUMENT.contains("deletePullRequestReview(input:"));
+        assert!(DISCARD_REVIEW_DOCUMENT.contains("pullRequestReviewId: $review"));
+        let gone = anyhow::anyhow!(
+            "gh api graphql failed: Could not resolve to a node with the global id of 'PRR_x'."
+        );
+        assert!(format!("{}", gone_review(gone)).contains("no longer on GitHub"));
+        let other = anyhow::anyhow!("HTTP 502");
+        assert_eq!(format!("{}", gone_review(other)), "HTTP 502");
+    }
+
+    #[test]
+    fn pagination_cursors_must_be_present_when_more_pages_exist() {
+        let more = serde_json::json!({
+            "pageInfo": { "hasNextPage": true, "endCursor": "C1" }
+        });
+        assert_eq!(
+            next_cursor_at(&more, "/pageInfo").unwrap().as_deref(),
+            Some("C1")
+        );
+        let last = serde_json::json!({
+            "pageInfo": { "hasNextPage": false, "endCursor": "C1" }
+        });
+        assert_eq!(next_cursor_at(&last, "/pageInfo").unwrap(), None);
+        let missing = serde_json::json!({
+            "pageInfo": { "hasNextPage": true, "endCursor": null }
+        });
+        assert!(next_cursor_at(&missing, "/pageInfo").is_err());
+    }
+
+    #[test]
+    fn pending_reviews_must_match_the_confirmed_snapshot() {
+        let expected = pending("PRR_1", "head", &["C1"]);
+        let mut found = expected.clone();
+        assert!(same_pending_review(&expected, &found));
+        found.comment_ids.push("C2".to_string());
+        found.comment_count = 2;
+        assert!(!same_pending_review(&expected, &found));
+        found = pending("PRR_1", "other", &["C1"]);
+        assert!(!same_pending_review(&expected, &found));
+        found = pending("PRR_2", "head", &["C1"]);
+        assert!(!same_pending_review(&expected, &found));
+    }
+
+    #[test]
+    fn file_pages_must_keep_the_expected_revision() {
+        let expected = model::Revision {
+            base_oid: "base".to_string(),
+            head_oid: "head".to_string(),
+        };
+        let page = |cursor_next: Option<&str>, head: &str, path: &str| {
+            serde_json::json!({
+                "repository": { "pullRequest": {
+                    "baseRefOid": "base",
+                    "headRefOid": head,
+                    "files": {
+                        "totalCount": 2,
+                        "pageInfo": {
+                            "hasNextPage": cursor_next.is_some(),
+                            "endCursor": cursor_next
+                        },
+                        "nodes": [{
+                            "path": path,
+                            "additions": 1,
+                            "deletions": 0,
+                            "changeType": "MODIFIED",
+                            "viewerViewedState": "UNVIEWED"
+                        }]
+                    }
+                } }
+            })
+        };
+        let mut calls = 0;
+        let mut progress = Vec::new();
+        let files = fetch_files_pages(
+            "acme/app",
+            7,
+            &expected,
+            |loaded, total| progress.push((loaded, total)),
+            |_| {
+                calls += 1;
+                match calls {
+                    1 => Ok(page(Some("C2"), "head", "a.rs")),
+                    _ => Ok(page(None, "head", "b.rs")),
+                }
+            },
+        )
+        .unwrap();
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["a.rs", "b.rs"]);
+        assert_eq!(calls, 2);
+        assert_eq!(progress, [(1, 2), (2, 2)]);
+
+        let mut call = 0;
+        let error = fetch_files_pages(
+            "acme/app",
+            7,
+            &expected,
+            |_, _| {},
+            |_| {
+                call += 1;
+                match call {
+                    1 => Ok(page(Some("C2"), "head", "a.rs")),
+                    _ => Ok(page(None, "new-head", "b.rs")),
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("changed while its files loaded"), "{error}");
     }
 }

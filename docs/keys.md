@@ -37,6 +37,7 @@ Every key, by where it works. Press `?` anywhere in revu for the same list.
 | `g` / `G`, `Space` / `b` | Top, bottom, page down, page up |
 | `r` | Fetch the pull request again |
 | `R` | Review: `Tab` picks Comment, Approve or Request changes. `ctrl+s` asks to confirm and `y` sends. Your pending line comments go with it. Request changes needs a comment; Comment needs a comment or line comments. Only Comment applies on your own PR, as GitHub requires, and on a merged or closed one. |
+| `Ctrl+R` (in the Review box) | Reviewers: type to filter, `↑`/`↓` move, `Space` ticks, `Enter` applies. Pending requests start ticked; untick one to drop it. Tick a member or team to request it. Submitted reviewers show their state with no checkbox: `Ctrl+R` re-requests the selected one, and `Ctrl+D` dismisses it after you type a message. With ticks not applied yet, the first `Esc` says so and keeps the menu; a second `Esc` drops them and goes back. With no ticks to apply, `Esc` goes back at once with your text kept. |
 | `a` | Hand off to a coding agent. A box shows what revu attaches: the PR, its base and head, your clone, and in select lines (`S`) the marked lines and the thread on the cursor's line. Write what you want; `Tab` completes a word from the diff's words and file names. Then `ctrl+s` lists where it goes, including the commands your config adds in [`handoff_targets`](configuration.md#handoff_targets); a target that takes the context alone needs no text. See [Hand a spot to a coding agent](how-to.md#hand-a-spot-to-a-coding-agent). |
 | `X` | Discard your pending review and every line comment in it, after a `y`. Any other answer, or `Esc`, keeps it, and the footer says `review not discarded`. |
 | `{` / `}` | Open the pull request before or after this one in stack order. See [Stacked pull requests](how-it-works.md#stacked-pull-requests). |
@@ -136,6 +137,7 @@ Reviews and comments are multi-line text boxes.
 | `ctrl+shift+a` | Select everything |
 | `ctrl+c`, `ctrl+x` | Copy, cut to the clipboard. With nothing selected, `ctrl+c` copies all the text. |
 | paste | Replaces the selection |
+| `Tab` | In a review or comment, after `@`, completes the login of a member of the repository owner's organization. The rest of the login shows dim at the cursor. In a review, `Tab` still picks Comment, Approve or Request changes when no login matches. |
 | `ctrl+s` | Send |
 | `esc` twice | Throw the text away |
 

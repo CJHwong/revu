@@ -80,7 +80,7 @@ The placeholders, replaced and quoted for the shell:
 | `{syntax_theme}` | The theme's `bat` theme |
 | `{added_bg}`, `{removed_bg}` | The theme's tints for added and removed lines |
 
-Write `{paths}`, not `"{paths}"`: the values are already quoted.
+Write `{paths}`, not `"{paths}"`: the values are already quoted. Commands run with `GIT_LITERAL_PATHSPECS=1`, so a path such as `[id].tsx` or `:(literal)z.txt` stays one literal file instead of Git pathspec syntax. The built-in commands also pass `core.quotepath=false` so non-ASCII paths print as UTF-8.
 
 The defaults are `word` (`git diff --word-diff`), `delta` and `difftastic`. The default `delta` command passes the theme placeholders, so all three share one set of syntax colors and tints, and follow a theme change. A list in your config replaces all three.
 

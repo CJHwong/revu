@@ -39,6 +39,7 @@ pub struct Stamp {
 impl Stamp {
     /// A stamp from the newest summary the app holds when the fetch starts. A stale
     /// summary only makes the activity look stale sooner.
+    #[cfg(test)]
     pub fn new(started: DateTime<Utc>, summary: &PrSummary) -> Stamp {
         Stamp {
             started,
@@ -140,6 +141,11 @@ impl PrCache {
 
     pub fn put_files(&mut self, pr: PrRef, commits: Commits, files: Vec<ChangedFile>) {
         self.files.insert(pr, (commits, files));
+    }
+
+    /// Drops a cached file list whose Viewed states may no longer match GitHub.
+    pub fn forget_files(&mut self, pr: &PrRef) {
+        self.files.remove(pr);
     }
 }
 

@@ -57,7 +57,9 @@ Note: the list replaces the default one, so copy the defaults in too if you want
 ## Review a pull request
 
 1. On Files changed, press `S` on a file to select lines. Move with `j`/`k`, press `V` for a range, and `Enter` to write a comment. `ctrl+s` saves it to your pending review.
-2. Press `R`, pick Comment, Approve or Request changes with `Tab`, write a summary, and press `ctrl+s`, then `y`.
+2. Press `R`, pick Comment, Approve or Request changes with `Tab`, write a summary, and press `ctrl+s`, then `y`. Type `@` and part of a login, then press `Tab` to complete a member of the repository owner's organization.
+
+To manage reviewers while you write, press `ctrl+r`. Type to filter, move with the arrow keys, and press `Space` to tick a reviewer. Pending requests start ticked: untick one to drop it, and tick an organization member or team to request a review. Press `Enter` to apply the ticks. Submitted reviewers show their state without a checkbox: select one and press `ctrl+r` to ask again, or `ctrl+d` to dismiss the review after you type a message. `Esc` goes back to the review box with your text kept.
 
 To change a pending comment, put the cursor on its line in select lines and press `Enter`; `x`, then `y`, deletes it. To throw away the pending review and its line comments instead, press `X`, then `y`.
 

@@ -38,10 +38,12 @@ use highlight::Syntax;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Rect;
 use ratatui::text::Text;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,7 +65,7 @@ enum Message {
     /// A repo's open PRs, which link its stacks.
     OpenLinks {
         repo: String,
-        result: Result<Vec<stack::Link>, String>,
+        result: Result<stack::OpenLinks, String>,
     },
     Preview {
         pr: PrRef,
@@ -79,24 +81,36 @@ enum Message {
         pr: PrRef,
         result: Result<Vec<github::RepoLabel>, String>,
     },
+    /// The members and teams of the repo owner's organization, for mentions and
+    /// reviewer requests.
+    OrgDirectory {
+        pr: PrRef,
+        result: Result<github::OrgDirectory, String>,
+    },
     /// One file's plain diff, for select lines.
     LineDiff {
         pr: PrRef,
+        base: String,
+        head: String,
         path: String,
         result: Result<String, String>,
     },
     LineNames {
         pr: PrRef,
+        commit: String,
         names: Vec<String>,
     },
     Definitions {
         pr: PrRef,
+        head: String,
         name: String,
         result: Result<(Vec<repo::GrepHit>, bool), String>,
     },
     /// The first changed line of each hunk in a file's plain diff.
     HunkFirsts {
         pr: PrRef,
+        base: String,
+        head: String,
         path: String,
         firsts: Vec<line_diff::LineAt>,
     },
@@ -111,8 +125,16 @@ enum Message {
     EditorFailed(String),
     /// A write to GitHub finished: a review, a line comment, or a discard.
     Written {
+        id: u64,
         pr: PrRef,
         result: Result<(), String>,
+    },
+    /// Agent discovery finished for one handoff request.
+    AgentTargets {
+        request: u64,
+        targets: Vec<handoff::Target>,
+        message: String,
+        values: handoff::Values,
     },
     /// A configured handoff target's command finished; the footer says how it went.
     HandedOff {
@@ -135,7 +157,7 @@ enum Message {
     Hunks {
         pr: PrRef,
         load: u64,
-        hunks: std::collections::HashMap<String, Vec<model::HunkLine>>,
+        hunks: model::PrHunks,
     },
     Detail {
         pr: PrRef,
@@ -144,22 +166,27 @@ enum Message {
     },
     Files {
         pr: PrRef,
+        load: u64,
+        revision: model::Revision,
         result: Result<Vec<ChangedFile>, String>,
     },
     /// A page of the file list arrived: the files so far and the PR's total.
     FilesProgress {
         pr: PrRef,
+        load: u64,
         loaded: usize,
         total: usize,
     },
     Viewed {
         pr: PrRef,
+        head_oid: String,
         paths: Vec<String>,
         viewed: bool,
         result: Result<(), String>,
     },
     Repo {
         pr: PrRef,
+        request: u64,
         result: Result<LocalRepo, String>,
     },
     /// Where the PR's clone is, or should go, found off the UI thread.
@@ -170,25 +197,33 @@ enum Message {
     Diff {
         pr: PrRef,
         key: DiffKey,
+        request: u64,
         result: Result<Text<'static>, String>,
     },
     Grep {
         pr: PrRef,
+        base: String,
+        head: String,
         query: String,
         result: Result<Vec<repo::GrepHit>, String>,
     },
     FindFiles {
         pr: PrRef,
+        base: String,
+        head: String,
         query: String,
         result: Result<Vec<(String, usize)>, String>,
     },
     FindWords {
         pr: PrRef,
+        base: String,
+        head: String,
         result: Result<Vec<String>, String>,
     },
     CloneRepos(Vec<String>),
     File {
         pr: PrRef,
+        commit: String,
         path: String,
         result: Result<Text<'static>, String>,
     },
@@ -215,15 +250,73 @@ struct Session {
     /// Viewed writes, sent one at a time in the order of the presses, so GitHub ends on
     /// the last one.
     viewed_writes: Sender<ViewedWrite>,
+    /// GitHub writes, also run in queue order so two state changes cannot land backwards.
+    write_queue: Sender<WriteJob>,
+    /// Bounded diff render workers and the newest request for each PR.
+    diff_queue: Sender<DiffTask>,
+    diff_latest: Arc<Mutex<HashMap<PrRef, u64>>>,
+    /// Bounded image workers.
+    image_queue: Sender<ImageTask>,
+    /// Bounded search workers and the newest query for each search kind and PR.
+    search_queue: Sender<SearchTask>,
+    search_latest: SearchLatest,
+    /// Bounded pool for one-shot background jobs.
+    bg_queue: Sender<BgJob>,
+    /// A message printed after the terminal restores, such as writes left pending on quit.
+    shutdown_note: Option<String>,
     /// When the last fetch of the inbox started, by r or in the background.
     last_fetch: Instant,
 }
 
 struct ViewedWrite {
     pr: PrRef,
+    head_oid: String,
     pull_request_id: String,
     paths: Vec<String>,
     viewed: bool,
+}
+
+struct WriteJob {
+    id: u64,
+    pr: PrRef,
+    run: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
+}
+
+struct DiffTask {
+    job: DiffJob,
+    command: Result<String, String>,
+    syntax: Option<Syntax>,
+}
+
+struct ImageTask {
+    item: markdown::Visual,
+    fit: ratatui::layout::Size,
+    picker: ratatui_image::picker::Picker,
+}
+
+struct BgJob {
+    run: Box<dyn FnOnce() + Send>,
+}
+
+type SearchId = (PrRef, u8);
+type SearchIdentity = (String, String, String);
+type SearchLatest = Arc<Mutex<HashMap<SearchId, SearchIdentity>>>;
+
+enum SearchTask {
+    FindFiles {
+        pr: PrRef,
+        dir: PathBuf,
+        base: String,
+        head: String,
+        query: String,
+    },
+    Grep {
+        pr: PrRef,
+        dir: PathBuf,
+        base: String,
+        head: String,
+        query: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -232,6 +325,11 @@ fn main() -> Result<()> {
     let config = config::load_or_init(&config_path)?;
     let (sender, receiver) = mpsc::channel();
     let viewed_writes = start_viewed_writer(sender.clone());
+    let write_queue = start_write_writer(sender.clone());
+    let (diff_queue, diff_latest) = start_diff_workers(sender.clone());
+    let image_queue = start_image_workers(sender.clone());
+    let (search_queue, search_latest) = start_search_workers(sender.clone());
+    let bg_queue = start_bg_workers(8);
     let mut session = Session {
         config,
         config_path,
@@ -240,6 +338,14 @@ fn main() -> Result<()> {
         enhanced_keys: false,
         pending_clone: None,
         viewed_writes,
+        write_queue,
+        diff_queue,
+        diff_latest,
+        image_queue,
+        search_queue,
+        search_latest,
+        bg_queue,
+        shutdown_note: None,
         last_fetch: Instant::now(),
     };
     let mut app = App::new();
@@ -272,6 +378,9 @@ fn main() -> Result<()> {
     save_seen(&mut app, &session);
     let restored = disable_input_modes(session.enhanced_keys);
     ratatui::restore();
+    if let Some(note) = session.shutdown_note.take() {
+        eprintln!("{note}");
+    }
     result.and(restored)
 }
 
@@ -306,10 +415,12 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, session: &mut Session) -> 
         app.settle_background(Instant::now());
         app.settle_find();
         dispatch_requests(app, session);
-        if let Some(action) = app.queued.take()
-            && !perform(action, terminal, app, session)?
-        {
-            return Ok(());
+        if let Some(action) = app.queued.take() {
+            let write = app.begin_write(&action);
+            if !perform(action, terminal, app, session, write)? {
+                wait_for_writes(terminal, app, session)?;
+                return Ok(());
+            }
         }
         let mut input = next_input(Duration::from_millis(100))?;
         // Every input already waiting is handled before the next draw, so a long wheel
@@ -318,6 +429,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, session: &mut Session) -> 
         let started = Instant::now();
         while let Some(current) = input {
             if !handle_input(current, terminal, app, session)? {
+                wait_for_writes(terminal, app, session)?;
                 return Ok(());
             }
             if started.elapsed() > Duration::from_millis(30) {
@@ -330,13 +442,107 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, session: &mut Session) -> 
     }
 }
 
+/// Waits a bounded time for queued and in-flight writes before the process exits, so
+/// normal shutdown does not silently discard them. A second Ctrl+C exits at once.
+fn spawn_bg(session: &Session, run: impl FnOnce() + Send + 'static) {
+    let _ = session.bg_queue.send(BgJob { run: Box::new(run) });
+}
+
+fn start_bg_workers(count: usize) -> Sender<BgJob> {
+    let (jobs, queue) = mpsc::channel::<BgJob>();
+    let queue = Arc::new(Mutex::new(queue));
+    for _ in 0..count {
+        let queue = queue.clone();
+        thread::spawn(move || {
+            loop {
+                let job = match queue.lock() {
+                    Ok(queue) => match queue.recv() {
+                        Ok(job) => job,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                };
+                (job.run)();
+            }
+        });
+    }
+    jobs
+}
+
+fn drain_pending_writes(
+    app: &mut App,
+    receiver: &Receiver<Message>,
+    timeout: Duration,
+    mut on_wait: impl FnMut(&mut App, Duration) -> bool,
+) -> Option<String> {
+    if app.pending_write_count() == 0 {
+        return None;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        apply_messages(app, receiver);
+        if app.pending_write_count() == 0 {
+            return None;
+        }
+        let left = app.pending_write_count();
+        if Instant::now() >= deadline {
+            return Some(format!(
+                "{left} GitHub write{} still pending; revu exited without confirming {}",
+                if left == 1 { "" } else { "s" },
+                if left == 1 { "it" } else { "them" }
+            ));
+        }
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        if on_wait(app, wait) {
+            return Some(format!(
+                "{left} GitHub write{} still pending; forced exit",
+                if left == 1 { "" } else { "s" }
+            ));
+        }
+    }
+}
+
+fn wait_for_writes(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    session: &mut Session,
+) -> Result<()> {
+    let note = drain_pending_writes(
+        app,
+        &session.receiver,
+        Duration::from_secs(5),
+        |app, wait| {
+            let left = app.pending_write_count();
+            app.notice = Some(format!(
+                "waiting for {left} GitHub write{}; press ctrl+c again to exit now",
+                if left == 1 { "" } else { "s" }
+            ));
+            let _ =
+                terminal.draw(|frame| ui::render(frame, app, &session.config.theme, Utc::now()));
+            if event::poll(wait).unwrap_or(false)
+                && let Ok(Event::Key(key)) = event::read()
+            {
+                return key.kind == KeyEventKind::Press
+                    && key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL);
+            }
+            false
+        },
+    );
+    session.shutdown_note = note;
+    Ok(())
+}
+
 fn save_seen(app: &mut App, session: &Session) {
     let changes = app.seen.take_unsaved();
     if changes.is_empty() {
         return;
     }
-    if let Err(error) = seen::save(&seen::path(&session.config_path), changes) {
+    if let Err(error) = seen::save(&seen::path(&session.config_path), changes.clone()) {
         app.error = Some(format!("new-since marks not saved: {error:#}"));
+        app.seen.restore(changes);
     }
 }
 
@@ -389,8 +595,8 @@ fn handle_input(
     };
     match action {
         Some(action) => {
-            app.saving = action.save_note().or(app.saving);
-            perform(action, terminal, app, session)
+            let write = app.begin_write(&action);
+            perform(action, terminal, app, session, write)
         }
         None => Ok(true),
     }
@@ -444,58 +650,123 @@ fn apply_messages(app: &mut App, receiver: &Receiver<Message>) {
             Message::Detail { pr, load, result } => {
                 app.set_loaded_detail(&pr, load, result.map(|detail| *detail))
             }
-            Message::Files { pr, result } => app.set_files(&pr, result),
-            Message::Written { pr, result } => app.set_written(&pr, result),
+            Message::Files {
+                pr,
+                load,
+                revision,
+                result,
+            } => app.set_loaded_files(&pr, load, revision, result),
+            Message::Written { id, pr, result } => app.set_written(id, &pr, result),
+            Message::AgentTargets {
+                request,
+                targets,
+                message,
+                values,
+            } => app.set_agent_targets(request, targets, message, values),
             Message::HandedOff {
                 target,
                 message,
                 result,
             } => finish_hand_off(app, &target, &message, result),
             Message::EditorFailed(message) => app.error = Some(message),
-            Message::LineDiff { pr, path, result } => app.set_line_rows(&pr, &path, result),
+            Message::LineDiff {
+                pr,
+                base,
+                head,
+                path,
+                result,
+            } => app.set_loaded_line_rows(&pr, &base, &head, &path, result),
             Message::Outline {
                 pr,
                 commit,
                 path,
                 outline,
             } => app.set_outline(&pr, commit, path, outline),
-            Message::HunkFirsts { pr, path, firsts } => app.set_hunk_firsts(&pr, path, firsts),
-            Message::LineNames { pr, names } => app.set_line_names(&pr, names),
-            Message::Definitions { pr, name, result } => app.set_definitions(&pr, name, result),
+            Message::HunkFirsts {
+                pr,
+                base,
+                head,
+                path,
+                firsts,
+            } => app.set_loaded_hunk_firsts(&pr, &base, &head, path, firsts),
+            Message::LineNames { pr, commit, names } => {
+                app.set_loaded_line_names(&pr, &commit, names)
+            }
+            Message::Definitions {
+                pr,
+                head,
+                name,
+                result,
+            } => app.set_loaded_definitions(&pr, &head, name, result),
             Message::Labels { pr, result } => app.set_repo_labels(&pr, result),
+            // Without the directory the comment box only loses mention completion.
+            Message::OrgDirectory { pr, result } => app.set_org_directory(&pr, result),
             Message::Preview { pr, result } => app.set_preview(pr, result),
-            Message::OpenLinks { repo, result } => app.set_open_links(repo, result),
+            Message::OpenLinks { repo, result } => app.set_open_links_result(repo, result),
             Message::Worktree { target, result } => open_in_worktree(app, target, result),
             Message::Image { item, result } => app.set_image(item, result),
-            Message::FilesProgress { pr, loaded, total } => {
-                app.set_files_progress(&pr, loaded, total)
-            }
+            Message::FilesProgress {
+                pr,
+                load,
+                loaded,
+                total,
+            } => app.set_files_progress(&pr, load, loaded, total),
             Message::Viewed {
                 pr,
+                head_oid,
                 paths,
                 viewed,
                 result,
-            } => app.set_viewed_result(&pr, &paths, viewed, result),
-            Message::Repo { pr, result } => app.set_repo(&pr, result),
+            } => app.set_viewed_result(&pr, &head_oid, &paths, viewed, result),
+            Message::Repo {
+                pr,
+                request,
+                result,
+            } => app.set_repo_result(&pr, request, result),
             Message::CloneLookup { job, result } => {
-                if app.shows(&job.pr) {
+                if app.accepts_repo_job(&job) {
                     app.clone_lookup = Some((job, result));
                 }
             }
-            Message::Diff { pr, key, result } => app.set_diff(&pr, key, result),
-            Message::Grep { pr, query, result } => app.set_find_repo(&pr, &query, result),
-            Message::FindFiles { pr, query, result } => app.set_find_files(&pr, &query, result),
+            Message::Diff {
+                pr,
+                key,
+                request,
+                result,
+            } => app.set_diff_result(&pr, key, request, result),
+            Message::Grep {
+                pr,
+                base,
+                head,
+                query,
+                result,
+            } => app.set_loaded_find_repo(&pr, &base, &head, &query, result),
+            Message::FindFiles {
+                pr,
+                base,
+                head,
+                query,
+                result,
+            } => app.set_loaded_find_files(&pr, &base, &head, &query, result),
             // Without the words the prompt only loses its completion.
-            Message::FindWords { pr, result } => {
-                app.set_find_words(&pr, result.unwrap_or_default())
-            }
-            Message::File { pr, path, result } => app.set_file(&pr, &path, result),
+            Message::FindWords {
+                pr,
+                base,
+                head,
+                result,
+            } => app.set_loaded_find_words(&pr, &base, &head, result.unwrap_or_default()),
+            Message::File {
+                pr,
+                commit,
+                path,
+                result,
+            } => app.set_loaded_file(&pr, &commit, &path, result),
             Message::CloneRepos(repos) => app.set_clone_repos(repos),
         }
     }
 }
 
-/// Fetches and encodes a gallery image off the UI thread, sized to the gallery.
+/// Queues a gallery image for one of the bounded image workers, sized to the gallery.
 fn load_image(
     terminal: &DefaultTerminal,
     app: &mut App,
@@ -505,12 +776,131 @@ fn load_image(
     let screen = terminal.size()?;
     let fit = gallery::image_area(Rect::new(0, 0, screen.width, screen.height)).as_size();
     let picker = app.picker.get_or_insert_with(gallery::picker).clone();
-    let sender = session.sender.clone();
-    thread::spawn(move || {
-        let result = gallery::load(&item, &picker, fit);
-        let _ = sender.send(Message::Image { item, result });
-    });
+    let task = ImageTask {
+        item: item.clone(),
+        fit,
+        picker,
+    };
+    if let Err(mpsc::SendError(task)) = session.image_queue.send(task) {
+        let _ = session.sender.send(Message::Image {
+            item: task.item,
+            result: Err("the image worker stopped".to_string()),
+        });
+    }
     Ok(())
+}
+
+fn start_image_workers(sender: Sender<Message>) -> Sender<ImageTask> {
+    let (tasks, queue) = mpsc::channel::<ImageTask>();
+    let queue = Arc::new(Mutex::new(queue));
+    for _ in 0..2 {
+        let queue = queue.clone();
+        let sender = sender.clone();
+        thread::spawn(move || {
+            loop {
+                let task = match queue.lock() {
+                    Ok(queue) => match queue.recv() {
+                        Ok(task) => task,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                };
+                let result = gallery::load(&task.item, &task.picker, task.fit);
+                if sender
+                    .send(Message::Image {
+                        item: task.item,
+                        result,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    tasks
+}
+
+fn start_search_workers(sender: Sender<Message>) -> (Sender<SearchTask>, SearchLatest) {
+    let (tasks, queue) = mpsc::channel::<SearchTask>();
+    let queue = Arc::new(Mutex::new(queue));
+    let latest = Arc::new(Mutex::new(HashMap::<SearchId, SearchIdentity>::new()));
+    for _ in 0..2 {
+        let queue = queue.clone();
+        let sender = sender.clone();
+        let latest = latest.clone();
+        thread::spawn(move || {
+            loop {
+                let task = match queue.lock() {
+                    Ok(queue) => match queue.recv() {
+                        Ok(task) => task,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                };
+                let current = |key: SearchId, query: &str| {
+                    latest
+                        .lock()
+                        .ok()
+                        .and_then(|latest| latest.get(&key).map(|entry| entry.2 == query))
+                        .unwrap_or(false)
+                };
+                match task {
+                    SearchTask::FindFiles {
+                        pr,
+                        dir,
+                        base,
+                        head,
+                        query,
+                    } => {
+                        if !current((pr.clone(), 0), &query) {
+                            continue;
+                        }
+                        let result = repo::files_with_text(&dir, &base, &head, &query)
+                            .map_err(|error| format!("{error:#}"));
+                        if sender
+                            .send(Message::FindFiles {
+                                pr,
+                                base,
+                                head,
+                                query,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    SearchTask::Grep {
+                        pr,
+                        dir,
+                        base,
+                        head,
+                        query,
+                    } => {
+                        if !current((pr.clone(), 1), &query) {
+                            continue;
+                        }
+                        let result = repo::find_in_repo(&dir, &head, &query)
+                            .map_err(|error| format!("{error:#}"));
+                        if sender
+                            .send(Message::Grep {
+                                pr,
+                                base,
+                                head,
+                                query,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    (tasks, latest)
 }
 
 /// Returns false when the app should quit.
@@ -519,6 +909,7 @@ fn perform(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     session: &mut Session,
+    write: Option<u64>,
 ) -> Result<bool> {
     match action {
         Action::Quit => return Ok(false),
@@ -540,11 +931,11 @@ fn perform(
             line,
         } => {
             let sender = session.sender.clone();
-            thread::spawn(move || {
+            spawn_bg(session, move || {
                 let names = repo::show_file(&dir, &commit, &path)
                     .map(|text| syntax::names_on_line(&path, text.as_bytes(), line))
                     .unwrap_or_default();
-                let _ = sender.send(Message::LineNames { pr, names });
+                let _ = sender.send(Message::LineNames { pr, commit, names });
             });
         }
         Action::FindDefinition {
@@ -555,10 +946,15 @@ fn perform(
             changed,
         } => {
             let sender = session.sender.clone();
-            thread::spawn(move || {
+            spawn_bg(session, move || {
                 let result = repo::definitions(&dir, &head, &name, &changed)
                     .map_err(|error| format!("{error:#}"));
-                let _ = sender.send(Message::Definitions { pr, name, result });
+                let _ = sender.send(Message::Definitions {
+                    pr,
+                    head,
+                    name,
+                    result,
+                });
             });
         }
         Action::FindWords {
@@ -568,10 +964,15 @@ fn perform(
             head,
         } => {
             let sender = session.sender.clone();
-            thread::spawn(move || {
+            spawn_bg(session, move || {
                 let result =
                     repo::diff_words(&dir, &base, &head).map_err(|error| format!("{error:#}"));
-                let _ = sender.send(Message::FindWords { pr, result });
+                let _ = sender.send(Message::FindWords {
+                    pr,
+                    base,
+                    head,
+                    result,
+                });
             });
         }
         Action::CloneRepos => {
@@ -583,7 +984,7 @@ fn perform(
                 .collect();
             let sender = session.sender.clone();
             // Each clone's origin is a git call, so the reading stays off the UI thread.
-            thread::spawn(move || {
+            spawn_bg(session, move || {
                 let _ = sender.send(Message::CloneRepos(repo::clones_in(&workspaces)));
             });
         }
@@ -594,25 +995,69 @@ fn perform(
             head,
             query,
         } => {
-            let sender = session.sender.clone();
-            let (repo_pr, repo_dir, repo_head, repo_query) =
-                (pr.clone(), dir.clone(), head.clone(), query.clone());
-            thread::spawn(move || {
-                let result = repo::files_with_text(&dir, &base, &head, &query)
-                    .map_err(|error| format!("{error:#}"));
-                let _ = sender.send(Message::FindFiles { pr, query, result });
-            });
-            // The same text in every file at the PR head, for n past the diff's last match.
-            let sender = session.sender.clone();
-            thread::spawn(move || {
-                let result = repo::find_in_repo(&repo_dir, &repo_head, &repo_query)
-                    .map_err(|error| format!("{error:#}"));
-                let _ = sender.send(Message::Grep {
-                    pr: repo_pr,
-                    query: repo_query,
-                    result,
-                });
-            });
+            for (kind, task) in [
+                (
+                    0_u8,
+                    SearchTask::FindFiles {
+                        pr: pr.clone(),
+                        dir: dir.clone(),
+                        base: base.clone(),
+                        head: head.clone(),
+                        query: query.clone(),
+                    },
+                ),
+                (
+                    1_u8,
+                    SearchTask::Grep {
+                        pr: pr.clone(),
+                        dir,
+                        base: base.clone(),
+                        head: head.clone(),
+                        query: query.clone(),
+                    },
+                ),
+            ] {
+                if let Ok(mut latest) = session.search_latest.lock() {
+                    latest.insert(
+                        (pr.clone(), kind),
+                        (base.clone(), head.clone(), query.clone()),
+                    );
+                }
+                if let Err(mpsc::SendError(task)) = session.search_queue.send(task) {
+                    match task {
+                        SearchTask::FindFiles {
+                            pr,
+                            base,
+                            head,
+                            query,
+                            ..
+                        } => {
+                            let _ = session.sender.send(Message::FindFiles {
+                                pr,
+                                base,
+                                head,
+                                query,
+                                result: Err("the search worker stopped".to_string()),
+                            });
+                        }
+                        SearchTask::Grep {
+                            pr,
+                            base,
+                            head,
+                            query,
+                            ..
+                        } => {
+                            let _ = session.sender.send(Message::Grep {
+                                pr,
+                                base,
+                                head,
+                                query,
+                                result: Err("the search worker stopped".to_string()),
+                            });
+                        }
+                    }
+                }
+            }
         }
         Action::ShowFile {
             pr,
@@ -624,12 +1069,13 @@ fn perform(
             let sender = session.sender.clone();
             let bat_theme = session.config.theme.bat_theme;
             let parse = !app.knows_outline(&pr, &commit, &path);
-            thread::spawn(move || {
+            spawn_bg(session, move || {
                 let result = repo::highlight_file(&dir, &commit, &path, line, bat_theme)
                     .map_err(|error| format!("{error:#}"))
                     .and_then(|bytes| highlight::to_text(&bytes, None));
                 let _ = sender.send(Message::File {
                     pr: pr.clone(),
+                    commit: commit.clone(),
                     path: path.clone(),
                     result,
                 });
@@ -671,14 +1117,18 @@ fn perform(
             if values.dir.is_none() {
                 values.dir = app.open_clone_dir();
             }
-            app.agent_menu = Some(app::AgentMenu {
-                targets: handoff::find_targets(
-                    values.dir.as_deref(),
-                    &session.config.handoff_targets,
-                ),
-                selected: 0,
-                message,
-                values,
+            let request = app.begin_agent_lookup();
+            let sender = session.sender.clone();
+            let custom = session.config.handoff_targets.clone();
+            let dir = values.dir.clone();
+            spawn_bg(session, move || {
+                let targets = handoff::find_targets(dir.as_deref(), &custom);
+                let _ = sender.send(Message::AgentTargets {
+                    request,
+                    targets,
+                    message,
+                    values,
+                });
             });
         }
         Action::HandOff {
@@ -690,14 +1140,16 @@ fn perform(
             pr,
             pull_request_id,
             head_oid,
+            pending,
             verdict,
             body,
-        } => start_write(session, pr, move || {
-            let review = github::Review {
+        } => start_write(session, pr, write, move || {
+            let target = github::Submission {
                 pull_request_id: &pull_request_id,
                 head_oid: &head_oid,
+                pending: pending.as_ref(),
             };
-            github::submit_review(&review, verdict, &body)
+            github::submit_review(&target, verdict, &body)
         }),
         Action::AddComment {
             pr,
@@ -705,7 +1157,7 @@ fn perform(
             head_oid,
             target,
             body,
-        } => start_write(session, pr, move || {
+        } => start_write(session, pr, write, move || {
             let comment = github::NewComment {
                 path: &target.path,
                 side: target.side,
@@ -725,12 +1177,14 @@ fn perform(
             let new = job.paths.last().cloned().unwrap_or_default();
             let parse_head = !app.knows_outline(&job.pr, &job.head, &new);
             let parse_base = !app.knows_outline(&job.pr, &job.base, &old);
-            thread::spawn(move || {
+            spawn_bg(session, move || {
                 let path = job.paths.last().cloned().unwrap_or_default();
                 let result = repo::file_diff(&job.dir, &job.base, &job.head, &job.paths)
                     .map_err(|error| format!("{error:#}"));
                 let _ = sender.send(Message::LineDiff {
                     pr: job.pr.clone(),
+                    base: job.base.clone(),
+                    head: job.head.clone(),
                     path: path.clone(),
                     result,
                 });
@@ -747,7 +1201,7 @@ fn perform(
         }
         Action::FetchLabels { pr } => {
             let sender = session.sender.clone();
-            thread::spawn(move || {
+            spawn_bg(session, move || {
                 let result = github::repo_labels(&pr.repo).map_err(|error| format!("{error:#}"));
                 let _ = sender.send(Message::Labels { pr, result });
             });
@@ -757,44 +1211,72 @@ fn perform(
             pull_request_id,
             add,
             remove,
-        } => start_write(session, pr, move || {
+        } => start_write(session, pr, write, move || {
             github::set_labels(&pull_request_id, &add, &remove)
+        }),
+        Action::UpdateReviewers {
+            pr,
+            pull_request_id,
+            requested,
+        } => start_write(session, pr, write, move || {
+            github::update_reviewers(&pull_request_id, Some(&requested), None)
+        }),
+        Action::RerequestReview {
+            pr,
+            pull_request_id,
+            ids,
+        } => start_write(session, pr, write, move || {
+            github::update_reviewers(&pull_request_id, None, Some(&ids))
+        }),
+        Action::DismissReview {
+            pr,
+            review_id,
+            message,
+        } => start_write(session, pr, write, move || {
+            github::dismiss_review(&review_id, &message)
         }),
         Action::Merge {
             pr,
             pull_request_id,
             head_oid,
             request,
-        } => start_write(session, pr, move || {
+        } => start_write(session, pr, write, move || {
             github::merge(&pull_request_id, &head_oid, request)
         }),
         Action::SetDraft {
             pr,
             pull_request_id,
             draft,
-        } => start_write(session, pr, move || {
+        } => start_write(session, pr, write, move || {
             github::set_draft(&pull_request_id, draft)
         }),
-        Action::EditDraft { pr, comment, body } => start_write(session, pr, move || {
+        Action::EditDraft { pr, comment, body } => start_write(session, pr, write, move || {
             github::edit_review_comment(&comment, &body)
         }),
-        Action::DeleteDraft { pr, comment } => {
-            start_write(session, pr, move || github::delete_review_comment(&comment))
-        }
+        Action::DeleteDraft { pr, comment } => start_write(session, pr, write, move || {
+            github::delete_review_comment(&comment)
+        }),
         Action::DiscardReview {
             pr,
-            pull_request_id,
-        } => start_write(session, pr, move || {
-            github::discard_review(&pull_request_id)
+            review_id,
+            expected,
+        } => start_write(session, pr, write, move || {
+            github::discard_review(&review_id, expected.as_ref())
         }),
         Action::ReplyToThread {
-            pr, thread, body, ..
-        } => start_write(session, pr, move || github::reply_to_thread(&thread, &body)),
+            pr,
+            pull_request_id,
+            thread,
+            body,
+            pending_review,
+        } => start_write(session, pr, write, move || {
+            github::reply_to_thread(&pull_request_id, &thread, &body, pending_review.as_deref())
+        }),
         Action::ResolveThread {
             pr,
             thread,
             resolved,
-        } => start_write(session, pr, move || {
+        } => start_write(session, pr, write, move || {
             github::set_thread_resolved(&thread, resolved)
         }),
         Action::CloneRepo { pr, dir } => match session.pending_clone.take() {
@@ -811,9 +1293,13 @@ fn perform(
         Action::SetViewed {
             pr,
             pull_request_id,
+            head_oid,
             paths,
             viewed,
-        } => start_viewed_sync(session, pr, pull_request_id, paths, viewed),
+        } => {
+            app.viewed_write_started();
+            start_viewed_sync(session, pr, head_oid, pull_request_id, paths, viewed);
+        }
     }
     Ok(true)
 }
@@ -912,11 +1398,12 @@ fn renderer_names(config: &Config) -> Vec<String> {
 
 /// Starts whatever the screen now needs: a file list, a local clone, or a diff.
 fn dispatch_requests(app: &mut App, session: &mut Session) {
-    if let Some(pr) = app.reload_after_write.take() {
+    let reloads = std::mem::take(&mut app.reload_after_write);
+    for pr in reloads {
         start_load(app, session, pr);
     }
-    if let Some(pr) = app.take_files_request() {
-        start_files_fetch(session, pr);
+    if let Some(job) = app.take_files_request() {
+        start_files_fetch(session, job);
     }
     if let Some((job, lookup)) = app.clone_lookup.take() {
         finish_repo_lookup(app, session, job, lookup);
@@ -936,11 +1423,22 @@ fn dispatch_requests(app: &mut App, session: &mut Session) {
     for repo in app.take_links_requests() {
         start_links_fetch(session, repo);
     }
+    if let Some(pr) = app.take_org_directory_request() {
+        start_org_directory_fetch(session, pr);
+    }
+}
+
+fn start_org_directory_fetch(session: &Session, pr: PrRef) {
+    let sender = session.sender.clone();
+    spawn_bg(session, move || {
+        let result = github::org_directory(&pr.repo).map_err(|error| format!("{error:#}"));
+        let _ = sender.send(Message::OrgDirectory { pr, result });
+    });
 }
 
 fn start_links_fetch(session: &Session, repo: String) {
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let result = github::fetch_open_links(&repo).map_err(|error| format!("{error:#}"));
         let _ = sender.send(Message::OpenLinks { repo, result });
     });
@@ -948,7 +1446,7 @@ fn start_links_fetch(session: &Session, repo: String) {
 
 fn start_preview_fetch(session: &Session, pr: PrRef) {
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let result = github::fetch_detail(&pr.repo, pr.number)
             .map(Box::new)
             .map_err(|error| format!("{error:#}"));
@@ -977,7 +1475,7 @@ fn prepare_repo(app: &mut App, session: &mut Session, job: RepoJob) {
     )));
     // The lookup reads every workspace folder and runs git, so it stays off the UI thread.
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let result =
             repo::find_clone(&workspaces, &job.pr.repo).map_err(|error| format!("{error:#}"));
         let _ = sender.send(Message::CloneLookup { job, result });
@@ -1024,9 +1522,9 @@ fn finish_repo_lookup(
                 dir.display(),
                 job.pr.repo
             );
-            app.set_repo(&job.pr, Err(message));
+            app.set_repo_result(&job.pr, job.request, Err(message));
         }
-        Err(error) => app.set_repo(&job.pr, Err(error)),
+        Err(error) => app.set_repo_result(&job.pr, job.request, Err(error)),
     }
 }
 
@@ -1106,10 +1604,14 @@ fn set_updated_within(app: &mut App, session: &mut Session, days: Option<u32>) {
 
 fn start_repo_fetch(session: &Session, job: RepoJob, dir: PathBuf, clone_first: bool) {
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let result =
             fetch_local_repo(&job, &dir, clone_first).map_err(|error| format!("{error:#}"));
-        let _ = sender.send(Message::Repo { pr: job.pr, result });
+        let _ = sender.send(Message::Repo {
+            pr: job.pr,
+            request: job.request,
+            result,
+        });
     });
 }
 
@@ -1124,10 +1626,12 @@ fn fetch_local_repo(job: &RepoJob, dir: &std::path::Path, clone_first: bool) -> 
         &job.base_oid,
         &job.head_oid,
     )?;
+    let merge_base = repo::merge_base(dir, &job.base_oid, &job.head_oid)?;
     let renames = repo::renames(dir, &job.base_oid, &job.head_oid)?;
     Ok(LocalRepo {
         dir: dir.to_path_buf(),
         renames,
+        merge_base,
     })
 }
 
@@ -1193,17 +1697,72 @@ fn render_diff(
 }
 
 fn start_diff(session: &Session, job: DiffJob) {
+    if let Ok(mut latest) = session.diff_latest.lock() {
+        latest.insert(job.pr.clone(), job.request);
+    }
     let command = renderer_command(session, &job);
     let syntax = renderer_syntax(session, &job);
-    let sender = session.sender.clone();
-    thread::spawn(move || {
-        let result = command.and_then(|command| render_diff(&job, &command, syntax));
-        let _ = sender.send(Message::Diff {
-            pr: job.pr,
-            key: job.key,
-            result,
+    let task = DiffTask {
+        job: job.clone(),
+        command,
+        syntax,
+    };
+    if let Err(mpsc::SendError(task)) = session.diff_queue.send(task) {
+        let _ = session.sender.send(Message::Diff {
+            pr: task.job.pr,
+            key: task.job.key,
+            request: task.job.request,
+            result: Err("the diff renderer stopped".to_string()),
         });
-    });
+    }
+}
+
+/// Two workers run diff renderers. A queued task for an older request of the same PR is
+/// skipped, so rapid resizing or file changes do not pile up obsolete processes.
+fn start_diff_workers(
+    sender: Sender<Message>,
+) -> (Sender<DiffTask>, Arc<Mutex<HashMap<PrRef, u64>>>) {
+    let (tasks, queue) = mpsc::channel::<DiffTask>();
+    let queue = Arc::new(Mutex::new(queue));
+    let latest = Arc::new(Mutex::new(HashMap::<PrRef, u64>::new()));
+    for _ in 0..2 {
+        let queue = queue.clone();
+        let sender = sender.clone();
+        let latest = latest.clone();
+        thread::spawn(move || {
+            loop {
+                let task = match queue.lock() {
+                    Ok(queue) => match queue.recv() {
+                        Ok(task) => task,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                };
+                let current = latest
+                    .lock()
+                    .ok()
+                    .and_then(|latest| latest.get(&task.job.pr).copied());
+                if current != Some(task.job.request) {
+                    continue;
+                }
+                let result = task
+                    .command
+                    .and_then(|command| render_diff(&task.job, &command, task.syntax));
+                if sender
+                    .send(Message::Diff {
+                        pr: task.job.pr,
+                        key: task.job.key,
+                        request: task.job.request,
+                        result,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    (tasks, latest)
 }
 
 /// Reads a changed file's structure once: the first changed line of each hunk, and the
@@ -1211,7 +1770,7 @@ fn start_diff(session: &Session, job: DiffJob) {
 fn start_structure(session: &Session, job: &DiffJob) {
     let sender = session.sender.clone();
     let job = job.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let path = job.paths.last().cloned().unwrap_or_default();
         let old = job.paths.first().cloned().unwrap_or_default();
         let firsts = repo::file_diff(&job.dir, &job.base, &job.head, &job.paths)
@@ -1219,6 +1778,8 @@ fn start_structure(session: &Session, job: &DiffJob) {
             .unwrap_or_default();
         let _ = sender.send(Message::HunkFirsts {
             pr: job.pr.clone(),
+            base: job.base.clone(),
+            head: job.head.clone(),
             path: path.clone(),
             firsts,
         });
@@ -1231,6 +1792,7 @@ fn start_structure(session: &Session, job: &DiffJob) {
 /// Copies the config's values the app reads or the settings panel shows.
 fn show_config(app: &mut App, config: &config::Config) {
     app.renderer_names = renderer_names(config);
+    app.set_renderers(config.diff_renderers.clone());
     app.editor_name =
         editor_command::editor_name(config.editor.as_ref(), &editor_command::shell_editor());
     app.editor_config = config.editor.clone();
@@ -1329,7 +1891,7 @@ fn fetch_groups(session: &mut Session, generation: u64, ask_gh: bool) {
         .map(|days| Local::now().date_naive() - chrono::Duration::days(i64::from(days)));
     for (index, group) in session.config.groups.iter().cloned().enumerate() {
         let sender = session.sender.clone();
-        thread::spawn(move || {
+        spawn_bg(session, move || {
             let result =
                 github::fetch_group(&group, updated_since).map_err(|error| format!("{error:#}"));
             if let Err(error) = &result
@@ -1382,7 +1944,7 @@ fn start_load(app: &mut App, session: &Session, pr: PrRef) {
 
 fn start_activity_fetch(session: &Session, pr: PrRef, load: u64) {
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let result = github::fetch_activity(&pr.repo, pr.number)
             .map(Box::new)
             .map_err(|error| format!("{error:#}"));
@@ -1407,7 +1969,7 @@ fn start_activity_fetch(session: &Session, pr: PrRef, load: u64) {
 
 fn start_detail_fetch(session: &Session, pr: PrRef, load: u64) {
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let result = github::fetch_detail(&pr.repo, pr.number)
             .map(Box::new)
             .map_err(|error| format!("{error:#}"));
@@ -1418,36 +1980,73 @@ fn start_detail_fetch(session: &Session, pr: PrRef, load: u64) {
     });
 }
 
-fn start_files_fetch(session: &Session, pr: PrRef) {
+fn start_files_fetch(session: &Session, job: app::FilesJob) {
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let progress = |loaded, total| {
             let _ = sender.send(Message::FilesProgress {
-                pr: pr.clone(),
+                pr: job.pr.clone(),
+                load: job.load,
                 loaded,
                 total,
             });
         };
-        let result = github::fetch_files(&pr.repo, pr.number, progress)
+        let result = github::fetch_files(&job.pr.repo, job.pr.number, &job.revision, progress)
             .map_err(|error| format!("{error:#}"));
         if let Err(error) = &result {
             report_gh_problem(&sender, error);
         }
-        let _ = sender.send(Message::Files { pr, result });
+        let _ = sender.send(Message::Files {
+            pr: job.pr,
+            load: job.load,
+            revision: job.revision,
+            result,
+        });
     });
 }
 
-/// Runs a write to GitHub off the UI thread; the PR reloads when it succeeds.
+/// Queues a GitHub write; one writer runs writes in order so their effects cannot land
+/// backwards. Each completion carries its operation ID.
 fn start_write(
     session: &Session,
     pr: PrRef,
+    id: Option<u64>,
     write: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
 ) {
-    let sender = session.sender.clone();
+    let id = id.expect("a GitHub write was registered before it ran");
+    let job = WriteJob {
+        id,
+        pr: pr.clone(),
+        run: Box::new(write),
+    };
+    if let Err(mpsc::SendError(job)) = session.write_queue.send(job) {
+        let _ = session.sender.send(Message::Written {
+            id: job.id,
+            pr: job.pr,
+            result: Err("the GitHub writer stopped".to_string()),
+        });
+    }
+}
+
+/// The one thread that runs GitHub writes, in queue order.
+fn start_write_writer(sender: Sender<Message>) -> Sender<WriteJob> {
+    let (jobs, queue) = mpsc::channel::<WriteJob>();
     thread::spawn(move || {
-        let result = write().map_err(|error| format!("{error:#}"));
-        let _ = sender.send(Message::Written { pr, result });
+        for job in queue {
+            let result = (job.run)().map_err(|error| format!("{error:#}"));
+            if sender
+                .send(Message::Written {
+                    id: job.id,
+                    pr: job.pr,
+                    result,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
     });
+    jobs
 }
 
 /// OSC 52 asks the terminal to set the clipboard, which also works over ssh; pbcopy
@@ -1500,7 +2099,7 @@ fn hand_off(
         let request = message.to_string();
         let sender = session.sender.clone();
         app.handed_off(Ok(format!("handing off to {}...", target.label())));
-        thread::spawn(move || {
+        spawn_bg(session, move || {
             let result = match handoff::deliver(&target, &values, &request) {
                 Ok(handoff::Delivery::Sent(note)) => Ok(note),
                 Ok(handoff::Delivery::RunHere(_)) => {
@@ -1586,12 +2185,14 @@ fn run_in_foreground(
 fn start_viewed_sync(
     session: &Session,
     pr: PrRef,
+    head_oid: String,
     pull_request_id: String,
     paths: Vec<String>,
     viewed: bool,
 ) {
     let write = ViewedWrite {
         pr,
+        head_oid,
         pull_request_id,
         paths,
         viewed,
@@ -1599,6 +2200,7 @@ fn start_viewed_sync(
     if let Err(mpsc::SendError(write)) = session.viewed_writes.send(write) {
         let _ = session.sender.send(Message::Viewed {
             pr: write.pr,
+            head_oid: write.head_oid,
             paths: write.paths,
             viewed: write.viewed,
             result: Err("the Viewed writer stopped".to_string()),
@@ -1615,6 +2217,7 @@ fn start_viewed_writer(sender: Sender<Message>) -> Sender<ViewedWrite> {
                 .map_err(|error| format!("{error:#}"));
             let message = Message::Viewed {
                 pr: write.pr,
+                head_oid: write.head_oid,
                 paths: write.paths,
                 viewed: write.viewed,
                 result,
@@ -1734,7 +2337,7 @@ fn open_in_editor(
     let mut process = Command::new("sh");
     process.arg("-c").arg(&command.shell).current_dir(dir);
     if !command.wait {
-        start_beside(process, &command.name, session.sender.clone());
+        start_beside(process, &command.name, session);
         app.saved = Some(note(&command.name));
         return Ok(());
     }
@@ -1754,13 +2357,14 @@ fn open_in_editor(
 }
 
 /// Starts an editor that has its own window, and reports it if it fails.
-fn start_beside(mut process: Command, name: &str, sender: Sender<Message>) {
+fn start_beside(mut process: Command, name: &str, session: &Session) {
     process
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let name = name.to_string();
-    thread::spawn(move || {
+    let sender = session.sender.clone();
+    spawn_bg(session, move || {
         let failure = match process.output() {
             Ok(output) if output.status.success() => return,
             Ok(output) => format!(
@@ -1780,7 +2384,7 @@ fn start_beside(mut process: Command, name: &str, sender: Sender<Message>) {
 fn start_worktree(app: &mut App, session: &Session, target: EditorTarget) {
     app.notice = Some("checking out the PR's head in a worktree...".to_string());
     let sender = session.sender.clone();
-    thread::spawn(move || {
+    spawn_bg(session, move || {
         let result = repo::worktree_root()
             .and_then(|root| repo::pr_worktree(&root, &target.dir, &target.pr, &target.head))
             .map_err(|error| format!("no worktree at the PR's head: {error:#}"));
@@ -1868,6 +2472,169 @@ fn wait_for_enter(message: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_write_writer_runs_jobs_in_order() {
+        let (sender, receiver) = mpsc::channel();
+        let queue = start_write_writer(sender);
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for id in [1_u64, 2, 3] {
+            let order = order.clone();
+            let pr = PrRef {
+                repo: "acme/app".to_string(),
+                number: 7,
+            };
+            queue
+                .send(WriteJob {
+                    id,
+                    pr,
+                    run: Box::new(move || {
+                        order.lock().unwrap().push(id);
+                        Ok(())
+                    }),
+                })
+                .unwrap();
+        }
+        let mut finished = Vec::new();
+        for _ in 0..3 {
+            match receiver.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Message::Written { id, result, .. } => {
+                    assert!(result.is_ok());
+                    finished.push(id);
+                }
+                _ => panic!("expected Written"),
+            }
+        }
+        assert_eq!(finished, [1, 2, 3]);
+        assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn diff_workers_skip_tasks_superseded_by_a_new_request() {
+        let (sender, receiver) = mpsc::channel();
+        let (queue, latest) = start_diff_workers(sender);
+        let pr = PrRef {
+            repo: "acme/app".to_string(),
+            number: 7,
+        };
+        let job = |request| crate::app::DiffJob {
+            pr: pr.clone(),
+            key: crate::app::DiffKey {
+                target: crate::app::DiffTarget::File("a.rs".to_string()),
+                renderer: 0,
+                width: 80,
+            },
+            request,
+            dir: std::env::temp_dir(),
+            base: "base".to_string(),
+            head: "head".to_string(),
+            paths: vec!["a.rs".to_string()],
+        };
+        latest.lock().unwrap().insert(pr.clone(), 2);
+        for (request, command) in [(1, "printf stale"), (2, "printf fresh")] {
+            queue
+                .send(DiffTask {
+                    job: job(request),
+                    command: Ok(command.to_string()),
+                    syntax: None,
+                })
+                .unwrap();
+        }
+        match receiver.recv_timeout(Duration::from_secs(3)).unwrap() {
+            Message::Diff {
+                request, result, ..
+            } => {
+                assert_eq!(request, 2);
+                assert!(result.is_ok());
+            }
+            _ => panic!("expected Diff"),
+        }
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the superseded task produced no message"
+        );
+    }
+
+    #[test]
+    fn shutdown_wait_handles_delayed_writes_timeouts_and_forced_exit() {
+        let pr = PrRef {
+            repo: "acme/app".to_string(),
+            number: 7,
+        };
+        let start_write = |app: &mut App| {
+            let action = Action::SetLabels {
+                pr: pr.clone(),
+                pull_request_id: "PR_node".to_string(),
+                add: vec!["L1".to_string()],
+                remove: Vec::new(),
+            };
+            app.begin_write(&action).expect("write id")
+        };
+        let (sender, receiver) = mpsc::channel();
+        let mut app = App::new();
+        let id = start_write(&mut app);
+        let delayed_pr = pr.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = sender.send(Message::Written {
+                id,
+                pr: delayed_pr,
+                result: Ok(()),
+            });
+        });
+        let note = drain_pending_writes(&mut app, &receiver, Duration::from_secs(1), |_, wait| {
+            std::thread::sleep(wait);
+            false
+        });
+        assert_eq!(note, None);
+        assert_eq!(app.pending_write_count(), 0);
+        assert_eq!(app.saved.as_deref(), Some("labels saved"));
+
+        let (_sender, receiver) = mpsc::channel();
+        let mut timed_out = App::new();
+        start_write(&mut timed_out);
+        let note = drain_pending_writes(
+            &mut timed_out,
+            &receiver,
+            Duration::from_millis(40),
+            |_, wait| {
+                std::thread::sleep(wait);
+                false
+            },
+        );
+        assert!(note.unwrap().contains("still pending"));
+
+        let (_sender, receiver) = mpsc::channel();
+        let mut forced = App::new();
+        start_write(&mut forced);
+        let note =
+            drain_pending_writes(&mut forced, &receiver, Duration::from_secs(2), |_, _| true);
+        assert!(note.unwrap().contains("forced exit"));
+
+        let (sender, receiver) = mpsc::channel();
+        let mut viewed = App::new();
+        viewed.viewed_write_started();
+        viewed.viewed_write_started();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            for index in 0..2 {
+                let _ = sender.send(Message::Viewed {
+                    pr: pr.clone(),
+                    head_oid: "head".to_string(),
+                    paths: vec![format!("{index}.rs")],
+                    viewed: true,
+                    result: Ok(()),
+                });
+            }
+        });
+        let note =
+            drain_pending_writes(&mut viewed, &receiver, Duration::from_secs(1), |_, wait| {
+                std::thread::sleep(wait);
+                false
+            });
+        assert_eq!(note, None);
+        assert_eq!(viewed.pending_write_count(), 0);
+    }
 
     #[test]
     fn no_renderer_is_an_error_the_diff_pane_shows() {
