@@ -14,6 +14,7 @@ use crate::github::{OrgDirectory, RepoLabel, ReviewerIds};
 use crate::line_cursor::LineCursor;
 use crate::line_diff::{DiffRow, RowKind};
 use crate::markdown::TextRow;
+use crate::quiet::QuietChange;
 use crate::repo::{GrepHit, LocalRepo, MAX_GREP_HITS};
 use crate::stack::{Link, RepoStack, StackIndex};
 
@@ -360,6 +361,15 @@ pub struct RepoJob {
     pub head_oid: String,
 }
 
+/// What a worker needs to find the files whose code did not change.
+pub struct QuietJob {
+    pub pr: PrRef,
+    pub dir: PathBuf,
+    pub base: String,
+    pub head: String,
+    pub paths: Vec<String>,
+}
+
 /// A view over the tab, read from the clone at the PR's head. Esc goes back one level.
 pub enum Overlay {
     File {
@@ -575,6 +585,9 @@ pub struct DetailView {
     pub outlines: HashMap<(String, String), Option<crate::syntax::Outline>>,
     /// Each changed file's hunks by their first changed line, once git returns them.
     pub hunk_firsts: HashMap<String, Vec<crate::line_diff::LineAt>>,
+    /// The files where only comments or docs changed, once a worker compared them.
+    pub quiet: HashMap<String, QuietChange>,
+    quiet_requested: bool,
     /// The files whose structure was asked for, so each is read once.
     structure_asked: HashSet<String>,
     /// D's definitions, walked with n and N in the file view.
@@ -672,6 +685,8 @@ impl DetailView {
             line_mode: None,
             outlines: HashMap::new(),
             hunk_firsts: HashMap::new(),
+            quiet: HashMap::new(),
+            quiet_requested: false,
             structure_asked: HashSet::new(),
             threads_open: false,
             flipped_threads: HashSet::new(),
@@ -4072,6 +4087,41 @@ impl App {
             base_oid,
             head_oid,
         })
+    }
+
+    /// Asks once per load for the code files whose code did not change. An added, deleted or
+    /// renamed file is left out: its whole text or its path is news.
+    pub fn take_quiet_request(&mut self) -> Option<QuietJob> {
+        let view = self.open_view()?;
+        if view.tab != Tab::Files || view.quiet_requested {
+            return None;
+        }
+        let paths: Vec<String> = view
+            .loaded_files()?
+            .iter()
+            .filter(|file| file.change == "modified" && crate::syntax::is_code(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+        let (dir, head, base) = view.head_in_clone().ok()?;
+        view.quiet_requested = true;
+        if paths.is_empty() {
+            return None;
+        }
+        Some(QuietJob {
+            pr: view.pr.clone(),
+            dir,
+            base,
+            head,
+            paths,
+        })
+    }
+
+    pub fn set_quiet(&mut self, job: &QuietJob, quiet: HashMap<String, QuietChange>) {
+        if let Some(view) = self.view_for(&job.pr)
+            && view.matches_revision(&job.base, &job.head)
+        {
+            view.quiet = quiet;
+        }
     }
 
     /// The diff the pane shows, when it is neither rendered nor being rendered.
@@ -12434,6 +12484,43 @@ mod tests {
             ("base000", "head999")
         );
         assert!(app.take_repo_request().is_none(), "asked twice");
+    }
+
+    #[test]
+    fn quiet_files_are_asked_for_once_and_stale_answers_are_dropped() {
+        let added = ChangedFile {
+            change: "added".to_string(),
+            ..file("new.py", ViewedState::Unviewed)
+        };
+        let mut files = vec![file("a.py", ViewedState::Unviewed), added];
+        for path in ["a.md", "a.json", "a.yaml", "Makefile"] {
+            files.push(file(path, ViewedState::Unviewed));
+        }
+        let (mut app, pr) = files_tab(files);
+        assert!(app.take_quiet_request().is_none(), "waits for the clone");
+        ready_repo(&mut app, &pr);
+        let mut job = app.take_quiet_request().expect("quiet job");
+        assert_eq!(job.paths, ["a.py"], "only modified code files");
+        assert_eq!(
+            (job.base.as_str(), job.head.as_str()),
+            ("base000", "head999")
+        );
+        assert!(app.take_quiet_request().is_none(), "asked twice");
+
+        let quiet = HashMap::from([("a.py".to_string(), QuietChange::Comments)]);
+        job.head = "old".to_string();
+        app.set_quiet(&job, quiet.clone());
+        assert!(view(&app).quiet.is_empty(), "an older head's answer");
+        job.head = "head999".to_string();
+        app.set_quiet(&job, quiet.clone());
+        assert_eq!(view(&app).quiet, quiet);
+    }
+
+    #[test]
+    fn a_pr_without_code_files_starts_no_quiet_check() {
+        let (mut app, pr) = files_tab(vec![file("a.md", ViewedState::Unviewed)]);
+        ready_repo(&mut app, &pr);
+        assert!(app.take_quiet_request().is_none());
     }
 
     #[test]
