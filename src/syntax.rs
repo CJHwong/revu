@@ -208,6 +208,21 @@ pub fn code_extensions() -> Vec<&'static str> {
         .collect()
 }
 
+/// The grammar for a programming language's file name. A docs or data language, such as
+/// Markdown or JSON, has no tags query and so gives None.
+fn code_grammar_index(path: &str) -> Option<usize> {
+    grammar_index(path).filter(|index| !GRAMMARS[*index].tags.is_empty())
+}
+
+pub fn is_code(path: &str) -> bool {
+    code_grammar_index(path).is_some()
+}
+
+/// The syntax tree of a file in a programming language, or None for any other file.
+pub fn parse_code(path: &str, code: &[u8]) -> Option<tree_sitter::Tree> {
+    parse(code_grammar_index(path)?, code)
+}
+
 fn parse(index: usize, code: &[u8]) -> Option<tree_sitter::Tree> {
     if code.len() > MAX_BYTES {
         return None;

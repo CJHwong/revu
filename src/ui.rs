@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
+use std::collections::HashMap;
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::{
@@ -25,6 +26,7 @@ use crate::model::{
     MergeMethod, MergeRequest, PrActivity, PrDetail, PrRef, PrSummary, RateLimit, ReviewState,
     Reviewer, ReviewerKind, Side, SinceCounts, ThreadLine, Turn, Verdict, ViewedState,
 };
+use crate::quiet::QuietChange;
 use crate::stack::{RepoStack, StackIndex};
 use crate::theme::{ON_STATE, PrState, Theme};
 use crate::{markdown, overview};
@@ -1805,7 +1807,15 @@ fn render_file_list(frame: &mut Frame, view: &mut DetailView, area: Rect, paint:
                 .activity
                 .as_ref()
                 .and_then(|result| result.as_ref().ok());
-            let line = file_row_line(row, files, activity, view.tree_view, width, paint);
+            let line = file_row_line(
+                row,
+                files,
+                activity,
+                &view.quiet,
+                view.tree_view,
+                width,
+                paint,
+            );
             let item = ListItem::new(line);
             // Styled here, not by the list, so it shows while the wheel scrolls the list
             // away from the selection.
@@ -1822,11 +1832,21 @@ fn render_file_list(frame: &mut Frame, view: &mut DetailView, area: Rect, paint:
         _ => items,
     };
     let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
+    let legend = quiet_legend(quiet_shown(view, files), width);
+    let legend_height = u16::from(legend.is_some());
     let list_area = Rect {
         y: area.y + 1,
-        height: area.height.saturating_sub(1),
+        height: area.height.saturating_sub(1 + legend_height),
         ..area
     };
+    if let Some(legend) = legend {
+        let legend_row = Rect {
+            y: list_area.bottom(),
+            height: area.height.saturating_sub(1).min(1),
+            ..area
+        };
+        frame.render_widget(Paragraph::new(paint.span(legend, theme.muted)), legend_row);
+    }
     // A list taller than its space keeps its last line for the "more below" count.
     let overflows = heights.iter().sum::<usize>() > list_area.height as usize;
     let list_area = Rect {
@@ -1865,6 +1885,28 @@ fn render_file_list(frame: &mut Frame, view: &mut DetailView, area: Rect, paint:
     view.clicks
         .extend(list_targets(list_area, &heights, offset));
     true
+}
+
+/// How many files the list dims, without those it hides as viewed.
+fn quiet_shown(view: &DetailView, files: &[ChangedFile]) -> usize {
+    view.visible_files()
+        .iter()
+        .filter(|index| view.quiet.contains_key(&files[**index].path))
+        .count()
+}
+
+/// What the dimmed rows mean, in the longest form that fits; None when no row is dimmed.
+fn quiet_legend(count: usize, width: usize) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let noun = if count == 1 { "file" } else { "files" };
+    let forms = [
+        format!(" dimmed: {count} {noun}, only comments or docs"),
+        format!(" dimmed: {count} comments/docs"),
+        format!(" {count} comments/docs"),
+    ];
+    forms.into_iter().find(|form| display_width(form) <= width)
 }
 
 /// The rows above the list's top and below its last shown row.
@@ -1921,6 +1963,10 @@ fn render_diff_pane(
     ];
     let right = find_note(view, paint);
     let mut below = Vec::new();
+    if let Some(change) = selected_quiet_change(view) {
+        let note = format!(" {} ", change.title());
+        below.push(Piece::new(paint.span(note, theme.muted), RANK_THREADS));
+    }
     let threads = selected_thread_note(view);
     if !threads.is_empty() {
         below.push(Piece::new(paint.span(threads, theme.accent), RANK_THREADS));
@@ -3126,6 +3172,13 @@ fn wrap_note(view: &DetailView) -> String {
 
 /// "✓ src/app/ main.rs  +3 -1", with the directory muted so the file name stands out.
 /// With the file list hidden, the diff pane names the file it shows.
+/// Set when the selected file's code did not change, on Files changed.
+fn selected_quiet_change(view: &DetailView) -> Option<QuietChange> {
+    let file = view.loaded_files()?.get(view.selected_file()?)?;
+    let change = view.quiet.get(&file.path).copied();
+    change.filter(|_| view.tab == Tab::Files)
+}
+
 /// The selected file's review threads for the diff pane's title, on Files changed.
 fn selected_thread_note(view: &DetailView) -> String {
     let (Some(Ok(activity)), Some(files), Some(index)) =
@@ -3204,6 +3257,7 @@ fn file_row_line(
     row: &FileRow,
     files: &[ChangedFile],
     activity: Option<&PrActivity>,
+    quiet: &HashMap<String, QuietChange>,
     tree: bool,
     width: usize,
     paint: Paint,
@@ -3233,6 +3287,7 @@ fn file_row_line(
                 file,
                 tree,
                 threads,
+                quiet.contains_key(&file.path),
                 width.saturating_sub(indent.len()),
                 paint,
             );
@@ -3243,10 +3298,12 @@ fn file_row_line(
 }
 
 /// `threads` is the number of review threads on the file, shown as ●N before the counts.
+/// A `quiet` file, whose code did not change, is dimmed so the others stand out.
 fn file_line(
     file: &ChangedFile,
     tree: bool,
     threads: usize,
+    quiet: bool,
     width: usize,
     paint: Paint,
 ) -> Line<'static> {
@@ -3271,14 +3328,23 @@ fn file_line(
     let name_width = display_width(&name).min(path_width);
     let directory = truncate_to_width(&directory, path_width - name_width);
     let padding = path_width.saturating_sub(display_width(&directory) + name_width);
+    let name = truncate_to_width(&name, name_width);
+    let (name, added, deleted) = match quiet {
+        true => (paint.span(name, theme.muted), theme.muted, theme.muted),
+        false => (
+            paint.bold(name, theme.foreground),
+            theme.success,
+            theme.danger,
+        ),
+    };
     Line::from(vec![
         paint.span(format!(" {marker} "), marker_color),
         paint.span(directory, theme.muted),
-        paint.bold(truncate_to_width(&name, name_width), theme.foreground),
+        name,
         Span::from(" ".repeat(padding)),
         paint.span(mark, theme.accent),
-        paint.span(format!(" +{}", file.additions), theme.success),
-        paint.span(format!(" -{}", file.deletions), theme.danger),
+        paint.span(format!(" +{}", file.additions), added),
+        paint.span(format!(" -{}", file.deletions), deleted),
     ])
 }
 
@@ -5215,6 +5281,45 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_file_is_dimmed_in_place() {
+        let theme = theme::by_name("dracula").unwrap();
+        let paint = Paint {
+            theme: &theme,
+            now: Utc::now(),
+        };
+        let file = ChangedFile {
+            path: "a.py".to_string(),
+            additions: 1,
+            deletions: 2,
+            change: "modified".to_string(),
+            viewed: ViewedState::Viewed,
+        };
+        let row = |quiet| file_line(&file, true, 1, quiet, 40, paint);
+        assert_eq!(texts(&[row(true)]), texts(&[row(false)]), "no text moves");
+        let color = |line: &Line, text: &str| {
+            let span = line.spans.iter().find(|span| span.content.contains(text));
+            span.and_then(|span| span.style.fg)
+        };
+        for text in ["a.py", "+1", "-2"] {
+            assert_eq!(color(&row(true), text), Some(theme.muted), "{text}");
+            assert_ne!(color(&row(false), text), Some(theme.muted), "{text}");
+        }
+        assert_eq!(color(&row(true), "✓"), Some(theme.success));
+        assert_eq!(color(&row(true), "●1"), Some(theme.accent));
+    }
+
+    #[test]
+    fn the_legend_says_what_dimmed_means_and_shortens_to_fit() {
+        assert_eq!(quiet_legend(0, 80), None);
+        let legend = |count, width| quiet_legend(count, width).unwrap();
+        assert_eq!(legend(4, 60), " dimmed: 4 files, only comments or docs");
+        assert_eq!(legend(1, 60), " dimmed: 1 file, only comments or docs");
+        assert_eq!(legend(4, 24), " dimmed: 4 comments/docs");
+        assert_eq!(legend(4, 18), " 4 comments/docs");
+        assert_eq!(quiet_legend(4, 5), None);
+    }
+
+    #[test]
     fn a_file_with_review_threads_shows_their_count_and_lines() {
         let theme = theme::by_name("dracula").unwrap();
         let paint = Paint {
@@ -5229,9 +5334,9 @@ mod tests {
             change: "modified".to_string(),
             viewed: ViewedState::Unviewed,
         };
-        let row = texts(&[file_line(&file, false, 2, 40, paint)]).remove(0);
+        let row = texts(&[file_line(&file, false, 2, false, 40, paint)]).remove(0);
         assert!(row.contains("●2 +1 -2"), "{row:?}");
-        let none = texts(&[file_line(&file, false, 0, 40, paint)]).remove(0);
+        let none = texts(&[file_line(&file, false, 0, false, 40, paint)]).remove(0);
         assert!(!none.contains('●'), "{none:?}");
         assert_eq!(
             display_width(&row),

@@ -16,6 +16,7 @@ mod markdown;
 mod mermaid;
 mod model;
 mod overview;
+mod quiet;
 mod repo;
 mod seen;
 mod sha256;
@@ -120,6 +121,11 @@ enum Message {
         commit: String,
         path: String,
         outline: Option<syntax::Outline>,
+    },
+    /// The files whose code did not change.
+    Quiet {
+        job: app::QuietJob,
+        result: Result<HashMap<String, quiet::QuietChange>, String>,
     },
     /// An editor started beside revu exited with an error.
     EditorFailed(String),
@@ -682,6 +688,10 @@ fn apply_messages(app: &mut App, receiver: &Receiver<Message>) {
                 path,
                 outline,
             } => app.set_outline(&pr, commit, path, outline),
+            Message::Quiet { job, result } => match result {
+                Ok(quiet) => app.set_quiet(&job, quiet),
+                Err(error) => app.error = Some(error),
+            },
             Message::HunkFirsts {
                 pr,
                 base,
@@ -1411,6 +1421,9 @@ fn dispatch_requests(app: &mut App, session: &mut Session) {
     if let Some(job) = app.take_repo_request() {
         prepare_repo(app, session, job);
     }
+    if let Some(job) = app.take_quiet_request() {
+        start_quiet_check(session, job);
+    }
     if let Some(job) = app.take_diff_request() {
         if app.wants_structure(&job) {
             start_structure(session, &job);
@@ -1426,6 +1439,15 @@ fn dispatch_requests(app: &mut App, session: &mut Session) {
     if let Some(pr) = app.take_org_directory_request() {
         start_org_directory_fetch(session, pr);
     }
+}
+
+fn start_quiet_check(session: &Session, job: app::QuietJob) {
+    let sender = session.sender.clone();
+    spawn_bg(session, move || {
+        let result = repo::quiet_changes(&job.dir, &job.base, &job.head, &job.paths)
+            .map_err(|error| format!("{error:#}"));
+        let _ = sender.send(Message::Quiet { job, result });
+    });
 }
 
 fn start_org_directory_fetch(session: &Session, pr: PrRef) {

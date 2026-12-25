@@ -1,6 +1,7 @@
 //! Local clones: finding the user's clone of a repo, fetching a PR into it without
 //! touching the working tree, and running diff renderers inside it.
 
+use crate::quiet::QuietChange;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fs;
@@ -401,6 +402,46 @@ fn definitions_in(files: &[(String, String)], name: &str) -> Vec<GrepHit> {
         }
     }
     hits
+}
+
+/// The files among `paths` whose change between the commits left their code alone.
+pub fn quiet_changes(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    paths: &[String],
+) -> Result<HashMap<String, QuietChange>> {
+    let mut old: HashMap<String, String> = read_files(dir, base, paths)?.into_iter().collect();
+    let pairs: Vec<(String, String, String)> = read_files(dir, head, paths)?
+        .into_iter()
+        .filter_map(|(path, new)| old.remove(&path).map(|old| (path, old, new)))
+        .collect();
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let chunk = pairs.len().div_ceil(cores).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = pairs
+            .chunks(chunk)
+            .map(|pairs| scope.spawn(move || quiet_changes_in(pairs)))
+            .collect();
+        let mut quiet = HashMap::new();
+        for worker in workers {
+            let found = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("comparing the files' code failed"))?;
+            quiet.extend(found);
+        }
+        Ok(quiet)
+    })
+}
+
+/// Each file is its path, its old text and its new text.
+fn quiet_changes_in(files: &[(String, String, String)]) -> Vec<(String, QuietChange)> {
+    files
+        .iter()
+        .filter_map(|(path, old, new)| {
+            crate::quiet::quiet_change(path, old, new).map(|change| (path.clone(), change))
+        })
+        .collect()
 }
 
 /// Many files at a commit in one `git cat-file --batch`, rather than a git per file.
@@ -1558,6 +1599,26 @@ mod tests {
                 "pub fn parse_grep_record(record: &[u8], prefix: &str) -> Option<GrepHit> {"
             )]
         );
+    }
+
+    #[test]
+    fn quiet_changes_names_the_files_whose_code_stayed() {
+        let dir = temp_dir("quiet");
+        run_git(&dir, &["init", "-q"]);
+        fs::write(dir.join("a.py"), "x = 1  # a\n").unwrap();
+        fs::write(dir.join("b.py"), "x = 1\n").unwrap();
+        let base = commit_all(&dir, "base");
+        fs::write(dir.join("a.py"), "x = 1  # b\n").unwrap();
+        fs::write(dir.join("b.py"), "x = 2\n").unwrap();
+        fs::write(dir.join("new.py"), "# new\n").unwrap();
+        let head = commit_all(&dir, "head");
+        let paths = ["a.py", "b.py", "new.py"].map(str::to_string);
+        let quiet = quiet_changes(&dir, &base, &head, &paths).unwrap();
+        assert_eq!(
+            quiet,
+            HashMap::from([("a.py".to_string(), QuietChange::Comments)])
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
