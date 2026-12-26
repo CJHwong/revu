@@ -127,8 +127,7 @@ pub fn activity_document() -> String {
            ... on BaseRefForcePushedEvent {{ createdAt }} ... on ReviewRequestedEvent {{ createdAt }} }} }} \
          reviewThreads(first: 100, after: $threadsCursor) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ id isResolved path line originalLine startLine originalStartLine \
            diffSide comments(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ id pullRequestReview {{ id state }} viewerDidAuthor author {{ __typename login }} createdAt body }} }} }} }} \
-         pendingReviews: reviews(first: 1, states: PENDING) {{ nodes {{ id commit {{ oid }} body \
-           comments(first: 100) {{ totalCount nodes {{ id }} }} }} }} \
+         pendingReviews: reviews(first: 1, states: PENDING) {{ nodes {{ {PENDING_REVIEW_FIELDS} }} }} \
          }} }} }}"
     )
 }
@@ -347,7 +346,10 @@ pub fn fetch_activity(repo: &str, number: u64) -> Result<PrActivity> {
         &["reviewThreads"],
         "threadsCursor",
     )?;
-    let pull_request = extend_thread_comments(repo, number, pull_request)?;
+    let mut pull_request = extend_thread_comments(repo, number, pull_request)?;
+    if let Some(review) = pull_request.pointer_mut("/pendingReviews/nodes/0") {
+        extend_pending_comments(review, &mut run_graphql)?;
+    }
     let pull_request = extend_connection_pages(
         &document,
         repo,
@@ -608,114 +610,122 @@ fn start_pending_review(review: &Review) -> Result<String> {
         .context("GitHub did not create the pending review")
 }
 
-/// Your pending review on the PR, asked fresh with its commit, body and comments.
-fn fetch_pending_review(pull_request_id: &str) -> Result<Option<PendingReviewSnapshot>> {
-    let document = "query($pr: ID!) { node(id: $pr) { ... on PullRequest { \
-                    reviews(first: 1, states: PENDING) { nodes { id commit { oid } body \
-                    comments(first: 100) { totalCount nodes { id } } } } } } }";
-    let response = run_graphql(&graphql_args(document, &[("pr", pull_request_id)], &[]))?;
+/// What revu compares before it submits or discards a pending review.
+const PENDING_REVIEW_FIELDS: &str = "id state commit { oid } body \
+    comments(first: 100) { totalCount pageInfo { hasNextPage endCursor } nodes { id body } }";
+
+const PENDING_COMMENTS_DOCUMENT: &str = "query($review: ID!, $cursor: String!) { \
+    node(id: $review) { ... on PullRequestReview { \
+    comments(first: 100, after: $cursor) { pageInfo { hasNextPage endCursor } \
+    nodes { id body } } } } }";
+
+/// Your pending review on the PR as GitHub has it now, with the first page of comments.
+fn query_pending_review(
+    pull_request_id: &str,
+    run: &mut impl FnMut(&[String]) -> Result<Value>,
+) -> Result<Option<Value>> {
+    let document = format!(
+        "query($pr: ID!) {{ node(id: $pr) {{ ... on PullRequest {{ \
+         reviews(first: 1, states: PENDING) {{ nodes {{ {PENDING_REVIEW_FIELDS} }} }} }} }} }}"
+    );
+    let response = run(&graphql_args(&document, &[("pr", pull_request_id)], &[]))?;
     let review = response.pointer("/node/reviews/nodes/0");
-    let Some(review) = review.filter(|review| !review.is_null()) else {
+    Ok(review.filter(|review| !review.is_null()).cloned())
+}
+
+/// Your pending review on the PR, asked fresh with its commit, body and every comment.
+fn fetch_pending_review(
+    pull_request_id: &str,
+    run: &mut impl FnMut(&[String]) -> Result<Value>,
+) -> Result<Option<PendingReviewSnapshot>> {
+    let Some(mut review) = query_pending_review(pull_request_id, run)? else {
         return Ok(None);
     };
+    extend_pending_comments(&mut review, run)?;
+    model::parse_pending_review(&review).map(Some)
+}
+
+/// The specific pending review, with its commit, body and every comment.
+fn fetch_pending_review_by_id(
+    review_id: &str,
+    run: &mut impl FnMut(&[String]) -> Result<Value>,
+) -> Result<Option<PendingReviewSnapshot>> {
+    let document = format!(
+        "query($review: ID!) {{ node(id: $review) {{ ... on PullRequestReview {{ \
+         {PENDING_REVIEW_FIELDS} }} }} }}"
+    );
+    let mut response = run(&graphql_args(&document, &[("review", review_id)], &[]))?;
+    let Some(review) = response
+        .pointer_mut("/node")
+        .filter(|review| review.get("state").and_then(Value::as_str) == Some("PENDING"))
+    else {
+        return Ok(None);
+    };
+    extend_pending_comments(review, run)?;
+    model::parse_pending_review(review).map(Some)
+}
+
+/// Adds the comments after the first page to a pending review node.
+fn extend_pending_comments(
+    review: &mut Value,
+    run: &mut impl FnMut(&[String]) -> Result<Value>,
+) -> Result<()> {
     let id = review
         .get("id")
         .and_then(Value::as_str)
         .context("GitHub returned a pending review without an id")?
         .to_string();
-    let comments = review.get("comments");
-    let comment_ids: Vec<String> = comments
-        .and_then(|comments| comments.get("nodes"))
-        .and_then(Value::as_array)
-        .map(|nodes| {
-            nodes
-                .iter()
-                .filter_map(|node| node.get("id").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let comment_count = comments
-        .and_then(|comments| comments.get("totalCount"))
-        .and_then(Value::as_u64)
-        .unwrap_or(comment_ids.len() as u64);
-    Ok(Some(PendingReviewSnapshot {
-        id,
-        commit_oid: review
-            .pointer("/commit/oid")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        body: review
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        comment_ids,
-        comment_count,
-    }))
-}
-
-/// The specific pending review, with its commit, body and comments.
-fn fetch_pending_review_by_id(review_id: &str) -> Result<Option<PendingReviewSnapshot>> {
-    let document = "query($review: ID!) { node(id: $review) { ... on PullRequestReview { \
-                    id commit { oid } body comments(first: 100) { totalCount nodes { id } } \
-                    state } } }";
-    let response = run_graphql(&graphql_args(document, &[("review", review_id)], &[]))?;
-    let review = response.pointer("/node");
-    let Some(review) = review.filter(|review| !review.is_null()) else {
-        return Ok(None);
-    };
-    if review.get("state").and_then(Value::as_str) != Some("PENDING") {
-        return Ok(None);
+    let mut cursor = next_cursor_at(review, "/comments/pageInfo")?;
+    let mut seen = HashSet::new();
+    while let Some(after) = cursor {
+        if !seen.insert(after.clone()) {
+            bail!("GitHub repeated the cursor for the comments of your pending review");
+        }
+        let strings = [("review", id.as_str()), ("cursor", after.as_str())];
+        let data = run(&graphql_args(PENDING_COMMENTS_DOCUMENT, &strings, &[]))?;
+        let comments = data
+            .pointer("/node/comments")
+            .context("your pending review went away while its comments loaded")?;
+        let nodes = comments.get("nodes").and_then(Value::as_array).cloned();
+        if let Some(target) = review
+            .pointer_mut("/comments/nodes")
+            .and_then(Value::as_array_mut)
+        {
+            target.extend(nodes.unwrap_or_default());
+        }
+        cursor = next_cursor_at(comments, "/pageInfo")?;
     }
-    let id = review
-        .get("id")
-        .and_then(Value::as_str)
-        .context("GitHub returned a pending review without an id")?
-        .to_string();
-    let comments = review.get("comments");
-    let comment_ids: Vec<String> = comments
-        .and_then(|comments| comments.get("nodes"))
-        .and_then(Value::as_array)
-        .map(|nodes| {
-            nodes
-                .iter()
-                .filter_map(|node| node.get("id").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let comment_count = comments
-        .and_then(|comments| comments.get("totalCount"))
-        .and_then(Value::as_u64)
-        .unwrap_or(comment_ids.len() as u64);
-    Ok(Some(PendingReviewSnapshot {
-        id,
-        commit_oid: review
-            .pointer("/commit/oid")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        body: review
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        comment_ids,
-        comment_count,
-    }))
+    Ok(())
 }
 
-fn same_pending_review(left: &PendingReviewSnapshot, right: &PendingReviewSnapshot) -> bool {
-    left.id == right.id
-        && left.commit_oid == right.commit_oid
-        && left.body == right.body
-        && left.comment_count == right.comment_count
-        && same_comment_ids(&left.comment_ids, &right.comment_ids)
+/// Why the pending review on GitHub is not the one the user confirmed, if it is not. A
+/// partial answer cannot show that nothing changed, so it counts as a change.
+fn check_confirmed(
+    expected: &PendingReviewSnapshot,
+    found: &PendingReviewSnapshot,
+) -> std::result::Result<(), &'static str> {
+    if expected.id != found.id {
+        return Err("your pending review was replaced on GitHub");
+    }
+    if !expected.has_same_content(found) {
+        return Err("your pending review changed on GitHub");
+    }
+    if !expected.is_complete() || !found.is_complete() {
+        return Err("GitHub did not return every comment of your pending review");
+    }
+    Ok(())
 }
 
-/// Your pending review's id, asked fresh for line comments that create or join one.
+/// Your pending review's id, asked fresh for line comments and replies that join it.
 fn find_pending_review(pull_request_id: &str) -> Result<Option<String>> {
-    Ok(fetch_pending_review(pull_request_id)?.map(|review| review.id))
+    let review = query_pending_review(pull_request_id, &mut run_graphql)?;
+    review
+        .map(|review| {
+            let id = review.get("id").and_then(Value::as_str);
+            id.map(str::to_string)
+                .context("GitHub returned a pending review without an id")
+        })
+        .transpose()
 }
 
 /// Adds a line comment to your pending review, creating the review first when there is
@@ -779,24 +789,8 @@ fn plan_submission(
                 .to_string(),
         ),
         (Some(expected), Some(found)) => {
-            if expected.id != found.id {
-                return Err(
-                    "your pending review was replaced on GitHub; press r and try again".to_string(),
-                );
-            }
-            if expected.body != found.body
-                || expected.comment_count != found.comment_count
-                || !same_comment_ids(&expected.comment_ids, &found.comment_ids)
-            {
-                return Err(
-                    "your pending review changed on GitHub; press r and try again".to_string(),
-                );
-            }
-            if expected.commit_oid != found.commit_oid {
-                return Err(
-                    "your pending review changed on GitHub; press r and try again".to_string(),
-                );
-            }
+            check_confirmed(expected, found)
+                .map_err(|reason| format!("{reason}; press r and try again"))?;
             if let Some(commit) = found.commit_oid.as_deref()
                 && commit != head_oid
             {
@@ -810,21 +804,10 @@ fn plan_submission(
     }
 }
 
-fn same_comment_ids(left: &[String], right: &[String]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut left = left.to_vec();
-    let mut right = right.to_vec();
-    left.sort();
-    right.sort();
-    left == right
-}
-
 /// Submits the pending review the user confirmed, or sends a new review in one step
 /// when they confirmed one with no pending review.
 pub fn submit_review(target: &Submission, verdict: Verdict, body: &str) -> Result<()> {
-    let found = fetch_pending_review(target.pull_request_id)?;
+    let found = fetch_pending_review(target.pull_request_id, &mut run_graphql)?;
     let plan = plan_submission(target.pending, found.as_ref(), target.head_oid)
         .map_err(anyhow::Error::msg)?;
     let (path, args) = match plan {
@@ -918,9 +901,8 @@ pub fn reply_to_thread(
     body: &str,
     expected_pending: Option<&str>,
 ) -> Result<()> {
-    let found = fetch_pending_review(pull_request_id)?;
-    let pending = plan_reply(expected_pending, found.as_ref().map(|r| r.id.as_str()))
-        .map_err(anyhow::Error::msg)?;
+    let found = find_pending_review(pull_request_id)?;
+    let pending = plan_reply(expected_pending, found.as_deref()).map_err(anyhow::Error::msg)?;
     let (document, strings) = match pending.as_deref() {
         Some(review) => (
             "mutation($thread: ID!, $body: String!, $review: ID!) { \
@@ -1041,16 +1023,13 @@ const DISCARD_REVIEW_DOCUMENT: &str = "mutation($review: ID!) { deletePullReques
 /// Deletes the exact pending review the user confirmed. The id is never resolved again,
 /// so a different pending review created since cannot be deleted in its place.
 pub fn discard_review(review_id: &str, expected: Option<&PendingReviewSnapshot>) -> Result<()> {
-    if let Some(expected) = expected {
-        let found = fetch_pending_review_by_id(review_id)?;
-        let matches = found
-            .as_ref()
-            .is_some_and(|found| same_pending_review(expected, found));
-        if !matches {
-            bail!(
-                "your pending review changed on GitHub; press r and try again before discarding it"
-            );
-        }
+    let expected = expected.context("press r to load your pending review before discarding it")?;
+    let found = fetch_pending_review_by_id(review_id, &mut run_graphql)?;
+    let Some(found) = found else {
+        bail!("your pending review was submitted or discarded elsewhere; press r to load the PR");
+    };
+    if let Err(reason) = check_confirmed(expected, &found) {
+        bail!("{reason}; press r and try again before discarding it");
     }
     let response = run_graphql(&graphql_args(
         DISCARD_REVIEW_DOCUMENT,
@@ -1922,12 +1901,22 @@ mod tests {
         }
     }
 
+    fn comment(id: &str, body: &str) -> model::PendingComment {
+        model::PendingComment {
+            id: id.to_string(),
+            body: body.to_string(),
+        }
+    }
+
     fn pending(id: &str, commit: &str, comments: &[&str]) -> PendingReviewSnapshot {
         PendingReviewSnapshot {
             id: id.to_string(),
             commit_oid: Some(commit.to_string()),
             body: String::new(),
-            comment_ids: comments.iter().map(|id| id.to_string()).collect(),
+            comments: comments
+                .iter()
+                .map(|id| comment(id, "Draft note"))
+                .collect(),
             comment_count: comments.len() as u64,
         }
     }
@@ -2042,16 +2031,112 @@ mod tests {
 
     #[test]
     fn pending_reviews_must_match_the_confirmed_snapshot() {
-        let expected = pending("PRR_1", "head", &["C1"]);
+        let expected = pending("PRR_1", "head", &["C1", "C2"]);
+        assert!(check_confirmed(&expected, &expected).is_ok());
+        let reordered = pending("PRR_1", "head", &["C2", "C1"]);
+        assert!(check_confirmed(&expected, &reordered).is_ok());
+        for (found, reason) in [
+            (pending("PRR_1", "head", &["C1"]), "changed"),
+            (pending("PRR_1", "head", &["C1", "C3"]), "changed"),
+            (pending("PRR_1", "other", &["C1", "C2"]), "changed"),
+            (pending("PRR_2", "head", &["C1", "C2"]), "replaced"),
+        ] {
+            let error = check_confirmed(&expected, &found).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_edited_draft_is_a_changed_review() {
+        let expected = pending("PRR_1", "head", &["C1", "C2"]);
         let mut found = expected.clone();
-        assert!(same_pending_review(&expected, &found));
-        found.comment_ids.push("C2".to_string());
-        found.comment_count = 2;
-        assert!(!same_pending_review(&expected, &found));
-        found = pending("PRR_1", "other", &["C1"]);
-        assert!(!same_pending_review(&expected, &found));
-        found = pending("PRR_2", "head", &["C1"]);
-        assert!(!same_pending_review(&expected, &found));
+        found.comments[1].body = "Rewritten on the web".to_string();
+        assert!(check_confirmed(&expected, &found).is_err());
+        assert!(
+            plan_submission(Some(&expected), Some(&found), "head")
+                .unwrap_err()
+                .contains("changed")
+        );
+    }
+
+    #[test]
+    fn a_partial_snapshot_confirms_nothing() {
+        let mut partial = pending("PRR_1", "head", &["C1"]);
+        partial.comment_count = 2;
+        let error = plan_submission(Some(&partial), Some(&partial), "head").unwrap_err();
+        assert!(error.contains("every comment"), "{error}");
+        assert!(error.contains("press r"), "{error}");
+        partial.comments.push(comment("C1", "Draft note"));
+        assert!(
+            check_confirmed(&partial, &partial).is_err(),
+            "a repeated comment does not stand in for a missing one"
+        );
+    }
+
+    /// GitHub with one pending review, which answers in pages of 100 comments.
+    fn answer_pending(comments: &[model::PendingComment], args: &[String]) -> Value {
+        let after = args.iter().find_map(|arg| arg.strip_prefix("cursor="));
+        let start: usize = after.map_or(0, |cursor| cursor.parse().unwrap());
+        let end = comments.len().min(start + 100);
+        let nodes: Vec<Value> = comments[start..end]
+            .iter()
+            .map(|comment| serde_json::json!({ "id": comment.id, "body": comment.body }))
+            .collect();
+        let review = serde_json::json!({
+            "id": "PRR_1", "state": "PENDING", "commit": { "oid": "head" }, "body": "",
+            "comments": {
+                "totalCount": comments.len(),
+                "pageInfo": { "hasNextPage": end < comments.len(), "endCursor": end.to_string() },
+                "nodes": nodes,
+            },
+        });
+        match args.iter().any(|arg| arg.starts_with("pr=")) {
+            true => serde_json::json!({ "node": { "reviews": { "nodes": [review] } } }),
+            false => serde_json::json!({ "node": review }),
+        }
+    }
+
+    #[test]
+    fn a_change_beyond_the_first_hundred_comments_is_seen() {
+        let comments: Vec<_> = (0..250)
+            .map(|number| comment(&format!("C{number}"), "Draft note"))
+            .collect();
+        let mut replaced = comments.clone();
+        replaced[249] = comment("C999", "Draft note");
+        let by_pull_request = |comments: &[model::PendingComment]| {
+            fetch_pending_review("PR_1", &mut |args: &[String]| {
+                Ok(answer_pending(comments, args))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let by_id = |comments: &[model::PendingComment]| {
+            fetch_pending_review_by_id("PRR_1", &mut |args: &[String]| {
+                Ok(answer_pending(comments, args))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let expected = by_pull_request(&comments);
+        assert_eq!(expected.comments.len(), 250);
+        assert!(expected.is_complete());
+        assert!(check_confirmed(&expected, &by_id(&comments)).is_ok());
+        assert!(check_confirmed(&expected, &by_pull_request(&replaced)).is_err());
+        assert!(check_confirmed(&expected, &by_id(&replaced)).is_err());
+    }
+
+    #[test]
+    fn a_submitted_review_is_not_found_as_pending() {
+        let submitted = serde_json::json!({ "node": { "id": "PRR_1", "state": "COMMENTED" } });
+        let found = fetch_pending_review_by_id("PRR_1", &mut |_: &[String]| Ok(submitted.clone()));
+        assert_eq!(found.unwrap(), None);
+    }
+
+    #[test]
+    fn every_pending_review_query_asks_for_the_comment_texts() {
+        assert!(PENDING_REVIEW_FIELDS.contains("nodes { id body }"));
+        assert!(PENDING_COMMENTS_DOCUMENT.contains("nodes { id body }"));
+        assert!(activity_document().contains(PENDING_REVIEW_FIELDS));
     }
 
     #[test]
