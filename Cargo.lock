@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "revu"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
