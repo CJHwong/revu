@@ -10058,7 +10058,10 @@ mod tests {
             id: "PRR_1".to_string(),
             commit_oid: Some("head999".to_string()),
             body: String::new(),
-            comment_ids: vec!["C1".to_string()],
+            comments: vec![crate::model::PendingComment {
+                id: "C1".to_string(),
+                body: "Draft note".to_string(),
+            }],
             comment_count: 1,
         };
         if let Some(Ok(activity)) = view_mut(&mut app).activity.as_mut() {

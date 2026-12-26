@@ -1,6 +1,6 @@
 //! Domain types for the inbox, and the conversion from GitHub's GraphQL shape.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -371,8 +371,35 @@ pub struct PendingReviewSnapshot {
     pub id: String,
     pub commit_oid: Option<String>,
     pub body: String,
-    pub comment_ids: Vec<String>,
+    pub comments: Vec<PendingComment>,
+    /// How many comments GitHub says the review has.
     pub comment_count: u64,
+}
+
+/// One comment of a pending review. An edit keeps the id, so only the text shows it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub struct PendingComment {
+    pub id: String,
+    pub body: String,
+}
+
+impl PendingReviewSnapshot {
+    /// False when GitHub counts comments that this snapshot does not hold.
+    pub fn is_complete(&self) -> bool {
+        self.sorted_comments().len() as u64 == self.comment_count
+    }
+
+    /// The same commit, body and comments, in any order.
+    pub fn has_same_content(&self, other: &PendingReviewSnapshot) -> bool {
+        self.commit_oid == other.commit_oid
+            && self.body == other.body
+            && self.comment_count == other.comment_count
+            && self.sorted_comments() == other.sorted_comments()
+    }
+
+    fn sorted_comments(&self) -> BTreeSet<&PendingComment> {
+        self.comments.iter().collect()
+    }
 }
 
 /// A comment in your pending review: a new line comment, or a reply to a thread.
@@ -905,7 +932,7 @@ struct RawPendingComments {
     #[serde(default)]
     total_count: u64,
     #[serde(default)]
-    nodes: Vec<RawId>,
+    nodes: Vec<PendingComment>,
 }
 
 #[derive(Deserialize)]
@@ -1364,15 +1391,21 @@ pub fn parse_activity(pull_request: &Value) -> Result<PrActivity> {
     })
 }
 
+/// `review` is a `PullRequestReview` node with the fields the pending review queries ask for.
+pub fn parse_pending_review(review: &Value) -> Result<PendingReviewSnapshot> {
+    let raw: RawPendingReview =
+        serde_json::from_value(review.clone()).context("parse pending review")?;
+    Ok(pending_snapshot(raw))
+}
+
 fn pending_snapshot(review: RawPendingReview) -> PendingReviewSnapshot {
-    let (comment_ids, comment_count) = match review.comments {
+    let (comments, comment_count) = match review.comments {
         Some(comments) => {
             let count = match comments.total_count {
                 0 if !comments.nodes.is_empty() => comments.nodes.len() as u64,
                 count => count,
             };
-            let ids = comments.nodes.into_iter().map(|node| node.id).collect();
-            (ids, count)
+            (comments.nodes, count)
         }
         None => (Vec::new(), 0),
     };
@@ -1380,7 +1413,7 @@ fn pending_snapshot(review: RawPendingReview) -> PendingReviewSnapshot {
         id: review.id,
         commit_oid: review.commit.map(|commit| commit.oid),
         body: review.body,
-        comment_ids,
+        comments,
         comment_count,
     }
 }
@@ -2509,6 +2542,13 @@ pub mod tests {
         );
     }
 
+    fn pending_comment(id: &str, body: &str) -> PendingComment {
+        PendingComment {
+            id: id.to_string(),
+            body: body.to_string(),
+        }
+    }
+
     #[test]
     fn your_pending_review_is_drafts_not_conversation() {
         let mut activity = activity_fixture();
@@ -2538,7 +2578,8 @@ pub mod tests {
             .push(reply);
         activity["pendingReviews"] = json!({ "nodes": [{
             "id": "P1", "commit": { "oid": "head999" }, "body": "draft body",
-            "comments": { "totalCount": 2, "nodes": [{ "id": "C1" }, { "id": "C2" }] }
+            "comments": { "totalCount": 2, "nodes": [
+                { "id": "C1", "body": "Draft note" }, { "id": "C2", "body": "Pending reply" }] }
         }] });
         let parsed = parse_activity(&activity).unwrap();
         assert_eq!(
@@ -2553,7 +2594,10 @@ pub mod tests {
                 id: "P1".to_string(),
                 commit_oid: Some("head999".to_string()),
                 body: "draft body".to_string(),
-                comment_ids: vec!["C1".to_string(), "C2".to_string()],
+                comments: vec![
+                    pending_comment("C1", "Draft note"),
+                    pending_comment("C2", "Pending reply"),
+                ],
                 comment_count: 2,
             })
         );
